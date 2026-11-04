@@ -7,6 +7,7 @@
 ## but we also guard every call so a dialog failure logs and returns a safe
 ## default (treated as "cancel") rather than crashing.
 
+import std/os
 import ../vendor/tinyfiledialogs/tinyfiledialogs as tfd
 
 type
@@ -91,13 +92,28 @@ func sanitizeForDialog(s: string): string =
 const
   mdFilterDesc = "Markdown and text files"
 
-proc openFileDialog*(title = "Open"): string =
+func dialogStart*(currentPath: string): string =
+  ## Where the Open and Save As dialogs should start: the folder of the document
+  ## that is open, so its neighbours are a click away rather than a walk from
+  ## wherever the dialog last was. Written with a trailing separator, which is
+  ## how the dialog library tells a directory to start in from a file to
+  ## preselect. A document with no path yet, or a bare name with no folder in
+  ## it, gives "", which leaves the dialog to its own default.
+  if currentPath.len == 0: return ""
+  let dir = currentPath.parentDir()
+  # parentDir answers a bare name with "" or "." depending on the Nim release;
+  # both mean "wherever the program is running", which is the default anyway.
+  if dir.len == 0 or dir == ".": return ""
+  dir & DirSep
+
+proc openFileDialog*(title = "Open", startDir = ""): string =
   ## Show a native open-file dialog. Returns the chosen path, or "" if the user
-  ## cancelled or the dialog could not be shown.
+  ## cancelled or the dialog could not be shown. `startDir`, when given, is the
+  ## folder the dialog opens in (see dialogStart).
   var patterns = allocCStringArray(["*.md", "*.markdown", "*.txt", "*.*"])
   try:
     let res = tfd.tinyfd_openFileDialog(
-      sanitizeForDialog(title).cstring, "".cstring,
+      sanitizeForDialog(title).cstring, startDir.cstring,
       4, patterns, mdFilterDesc.cstring, 0)
     result = if res.isNil: "" else: $res
   except CatchableError as e:
@@ -106,13 +122,15 @@ proc openFileDialog*(title = "Open"): string =
   finally:
     deallocCStringArray(patterns)
 
-proc saveFileDialog*(title = "Save As", suggestedName = "untitled.md"): string =
+proc saveFileDialog*(title = "Save As", suggestedName = "untitled.md",
+                     startDir = ""): string =
   ## Show a native save-file dialog. Returns the chosen path, or "" on cancel or
-  ## failure.
+  ## failure. `startDir`, when given, is the folder the dialog opens in, with
+  ## `suggestedName` filled in as the name to save under.
   var patterns = allocCStringArray(["*.md", "*.markdown", "*.txt"])
   try:
     let res = tfd.tinyfd_saveFileDialog(
-      sanitizeForDialog(title).cstring, suggestedName.cstring,
+      sanitizeForDialog(title).cstring, (startDir & suggestedName).cstring,
       3, patterns, mdFilterDesc.cstring)
     result = if res.isNil: "" else: $res
   except CatchableError as e:

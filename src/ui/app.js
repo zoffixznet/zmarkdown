@@ -19,6 +19,8 @@
  *   recentState() / recentRemove(path) / recentClear() / recentSetEnabled(on)
  *   newWindow()            -> {ok}   (a second instance of the app)
  *   setWindowTitle(name)   (the native window/taskbar title)
+ *   docPaths()             -> {shown, absolute, folder} for the open document
+ *   copyText(text)         -> {ok} (the system clipboard, written natively)
  *   requestExit(dirty, text) -> {exit: bool}
  *   logMsg(s)
  */
@@ -38,6 +40,7 @@
   const fileMenu = $("file-menu");
   const btnFile = $("btn-file");
   const docTitle = $("doc-title");
+  const pathMenu = $("path-menu");
   const btnNavBack = $("nav-back");
   const btnNavFwd = $("nav-fwd");
   const emptyHint = $("empty-hint");
@@ -359,6 +362,110 @@
       paintTitle();
     }
   }
+
+  /* ---- Copying the path (right-click on the toolbar's path) ------------ */
+
+  // One way to put text on the clipboard, for every copy the page offers. Nim
+  // does it natively where it can; where it cannot, the engine's clipboard API
+  // is tried, and then the old select-and-copy trick, which needs no permission.
+  async function copyToClipboard(text) {
+    try {
+      const r = await window.copyText(text);
+      if (r && r.ok) return true;
+    } catch (e) {}
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (e) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  let pathMenuPaths = null;   // what the open menu's rows would copy
+
+  function closePathMenu() {
+    if (!pathMenu.classList.contains("open")) return;
+    pathMenu.classList.remove("open");
+    pathMenuPaths = null;
+  }
+
+  async function openPathMenu(x, y) {
+    let paths = null;
+    try { paths = await window.docPaths(); } catch (e) {}
+    // Nothing open, nothing to copy: the menu stays away.
+    if (!paths || !paths.absolute) return;
+    pathMenuPaths = paths;
+    closeMenu();
+    pathMenu.classList.add("open");
+    // Open at the pointer, but never off the edge of the window: the path sits
+    // at the right-hand end of the toolbar, where a menu hung to the right of
+    // the click would be mostly out of view.
+    const w = pathMenu.offsetWidth, h = pathMenu.offsetHeight;
+    const left = Math.max(4, Math.min(x, window.innerWidth - w - 4));
+    const top = Math.max(4, Math.min(y, window.innerHeight - h - 4));
+    pathMenu.style.left = left + "px";
+    pathMenu.style.top = top + "px";
+    // Focus the first row, so the keyboard works from the moment it opens:
+    // the arrows walk the rows, Enter copies, Escape puts the menu away.
+    const first = pathMenu.querySelector("button");
+    if (first) first.focus();
+  }
+
+  docTitle.addEventListener("contextmenu", (ev) => {
+    // Only the path itself has a menu; with no document open the engine's own
+    // menu (or nothing) is as good an answer as any.
+    if (!ev.target.closest(".path") || baseTitle === "Untitled") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    openPathMenu(ev.clientX, ev.clientY);
+  });
+
+  pathMenu.addEventListener("click", async (ev) => {
+    const b = ev.target.closest("button[data-copy]");
+    if (!b) return;
+    ev.stopPropagation();
+    const which = b.getAttribute("data-copy");
+    const text = pathMenuPaths ? (pathMenuPaths[which] || "") : "";
+    closePathMenu();
+    if (text) await copyToClipboard(text);
+  });
+
+  pathMenu.addEventListener("keydown", (ev) => {
+    const rows = Array.from(pathMenu.querySelectorAll("button"));
+    const at = rows.indexOf(document.activeElement);
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      const step = ev.key === "ArrowDown" ? 1 : -1;
+      rows[(at + step + rows.length) % rows.length].focus();
+    } else if (ev.key === "Tab") {
+      // The menu is modal in spirit: leaving it closes it.
+      closePathMenu();
+    }
+  });
+
+  // Any click outside the menu, or a right-click anywhere else, puts it away.
+  document.addEventListener("mousedown", (ev) => {
+    if (!pathMenu.contains(ev.target)) closePathMenu();
+  });
+  document.addEventListener("contextmenu", (ev) => {
+    if (!pathMenu.contains(ev.target)) closePathMenu();
+  });
+  window.addEventListener("blur", closePathMenu);
+  window.addEventListener("resize", closePathMenu);
 
   /* ---- Session document history (the back and forward arrows) ---------- */
 
@@ -1112,6 +1219,7 @@
   /* ---- File menu ------------------------------------------------------- */
 
   function openMenu() {
+    closePathMenu();
     fileMenu.classList.add("open");
     btnFile.setAttribute("aria-expanded", "true");
     // Draw the list we already know about first, so the menu opens at its full
@@ -1721,6 +1829,7 @@
   // Escape backs out of whatever is open, innermost first.
   window.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;
+    if (pathMenu.classList.contains("open")) { closePathMenu(); return; }
     if (!settingsOverlay.hidden) { closeSettings(); return; }
     if (find.open) closeFind();
   });

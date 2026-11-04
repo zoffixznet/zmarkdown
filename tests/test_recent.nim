@@ -122,14 +122,20 @@ suite "view mode names":
     check parseViewMode("reading").isNone
 
 suite "the view a document opens in":
-  test "a remembered view wins, whatever is in the document":
-    check openingView(some(vmPreview), blank = true, remembering = true,
-                      lastChosen = vmSplit) == vmPreview
+  test "a remembered view wins for a document with something in it":
     check openingView(some(vmText), blank = false, remembering = true,
                       lastChosen = vmSplit) == vmText
+    check openingView(some(vmSplit), blank = false, remembering = true,
+                      lastChosen = vmText) == vmSplit
 
   test "an empty document opens in Text, to be written in":
     check openingView(none(ViewMode), blank = true, remembering = true,
+                      lastChosen = vmSplit) == vmText
+    # Even one remembered in Preview: a preview of nothing is no use to anyone,
+    # and an empty file is there to be typed into.
+    check openingView(some(vmPreview), blank = true, remembering = true,
+                      lastChosen = vmSplit) == vmText
+    check openingView(some(vmSplit), blank = true, remembering = true,
                       lastChosen = vmSplit) == vmText
     # Emptiness is a property of the document, not of what is remembered, so
     # this holds with the remembering switched off too.

@@ -20,18 +20,20 @@ func openingView*(remembered: Option[ViewMode]; blank, remembering: bool;
                   lastChosen: ViewMode): ViewMode =
   ## Which view a document opens in.
   ##
-  ## A document we remember comes back the way it was left, whatever is in it -
-  ## that is the whole point of remembering. Failing that, an empty document
-  ## opens in Text: there is nothing to preview, and a file with nothing in it
-  ## is nearly always one just created to be written in. A document with
-  ## something in it opens in Preview, because opening someone's file is far
-  ## more often reading it than editing it.
+  ## An empty document opens in Text, whatever is remembered about it: there is
+  ## nothing to preview, and a file with nothing in it is nearly always one just
+  ## created, or just emptied, to be written in. A preview of nothing is a trap,
+  ## not a view, so a memory of one is not honoured. Anything with something in
+  ## it that we remember comes back the way it was left - that is the whole
+  ## point of remembering. Failing that, a document with something in it opens
+  ## in Preview, because opening someone's file is far more often reading it
+  ## than editing it.
   ##
   ## `remembering` off means nothing is known about any file, so anything that
   ## is not empty falls back to the view last chosen by hand - which is what
   ## every file got before views were remembered at all.
-  if remembered.isSome: remembered.get
-  elif blank: vmText
+  if blank: vmText
+  elif remembered.isSome: remembered.get
   elif not remembering: lastChosen
   else: vmPreview
 

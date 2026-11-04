@@ -284,7 +284,27 @@ button.icon svg { width: 16px; height: 16px; display: block; }
   white-space: nowrap;
   direction: rtl;
   opacity: 0.75;
+  /* The rest of the toolbar is not selectable, but the path is text somebody
+     may well want a piece of: let it be swept with the mouse and copied. */
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
 }
+.doc-title .path::selection, .doc-title .path *::selection {
+  background: var(--accent);
+  color: var(--paper);
+}
+
+/* The copy menu for the path: the same panel as the File menu, but pinned to
+   wherever the right-click landed rather than under a button. */
+.menu.path-menu {
+  position: fixed;
+  top: 0;
+  left: 0;
+  min-width: 11rem;
+}
+.menu.path-menu button { justify-content: flex-start; }
+.menu.path-menu button:focus-visible { background: var(--accent-soft); color: var(--ink); }
 /* The file's own name, picked out of the path around it. */
 .doc-title .name { color: var(--ink); font-weight: 500; }
 .doc-title .dirty {

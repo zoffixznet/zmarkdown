@@ -35,6 +35,9 @@ import core/cli
 when defined(linux):
   {.emit: """/*TYPESECTION*/
 #include <gtk/gtk.h>
+#ifdef GDK_WINDOWING_X11
+#include <gdk/gdkx.h>
+#endif
 
 /* Live window geometry, kept current by GTK signal handlers. The size is
    recorded only while not maximized, so it always holds the size to restore to
@@ -79,9 +82,19 @@ extern "C" void zmSetProgramClass(const char* cls) {
 
 /* Ask the window manager to put this window in front of the person who started
    it - on the desktop they are looking at, not wherever the window happened to
-   be placed. */
+   be placed. Presenting alone is not always enough: some window managers put a
+   new window on the desktop they associate with the application (where another
+   of its windows already is, or where a stale launch record says it was
+   started), and then merely raise it there, out of sight. On X11 GDK can say
+   outright "the desktop being looked at right now", so say it first. */
 extern "C" void zmPresentWindow(void* win) {
   if (!win) return;
+#ifdef GDK_WINDOWING_X11
+  GdkWindow* gw = gtk_widget_get_window(GTK_WIDGET(win));
+  if (gw && GDK_IS_X11_DISPLAY(gdk_window_get_display(gw))) {
+    gdk_x11_window_move_to_current_desktop(gw);
+  }
+#endif
   gtk_window_present(GTK_WINDOW(win));
 }
 extern "C" int zmGetWinW(void)   { return zmWinW; }
@@ -287,6 +300,19 @@ extern "C" void zmForceCpuRendering(void* window) {
     g_object_set(G_OBJECT(s), "enable-2d-canvas-acceleration", FALSE, NULL);
 }
 
+/* The system clipboard, written natively: the page's own clipboard API is
+   gated behind permissions and a secure context, neither of which an embedded
+   page from no origin reliably has, and this is the one copy that must simply
+   work. The read-back exists for the self-test, which has no other way to see
+   what landed on the clipboard; the returned string is owned by the caller. */
+extern "C" void zmClipboardSetText(const char* s) {
+  gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), s, -1);
+}
+extern "C" char* zmClipboardGetText(void) {
+  return gtk_clipboard_wait_for_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
+}
+extern "C" void zmClipboardFree(char* s) { g_free(s); }
+
 /* WebKitGTK runtime version check, callable before any webview exists. */
 extern "C" int zmWebKitAtLeast(int major, int minor) {
   unsigned mj = webkit_get_major_version();
@@ -307,6 +333,9 @@ extern "C" int zmWebKitAtLeast(int major, int minor) {
   proc zmProbeAccelInline(outBuf: cstring; cap: cint): cint {.importc, nodecl.}
   proc zmForceCpuRendering(win: pointer) {.importc, nodecl.}
   proc zmWebKitAtLeast(major, minor: cint): cint {.importc, nodecl.}
+  proc zmClipboardSetText(s: cstring) {.importc, nodecl.}
+  proc zmClipboardGetText(): cstring {.importc, nodecl.}
+  proc zmClipboardFree(s: cstring) {.importc, nodecl.}
 
 when defined(windows):
   {.emit: """/*TYPESECTION*/
@@ -1322,7 +1351,7 @@ proc jsRecentSetEnabled(id: string; req: JsonNode): string =
 proc doOpen(text: string): tuple[opened: bool, content, title: string] =
   ## Show an open dialog and read the chosen file. Errors show a dialog and leave
   ## the current document intact.
-  let path = openFileDialog("Open")
+  let path = openFileDialog("Open", dialogStart(app.currentPath))
   if path.len == 0:
     return (false, "", "")
   let r = readTextFile(path)
@@ -1353,8 +1382,11 @@ proc doSaveTo(path, text: string): bool =
   true
 
 proc doSaveAs(text: string): tuple[saved: bool, title: string] =
+  ## Save under a new name. The dialog starts in the open document's own
+  ## folder with its own name filled in, so "a copy next to this one" is the
+  ## default rather than a journey.
   let suggested = if app.currentPath.len > 0: extractFilename(app.currentPath) else: "untitled.md"
-  let path = saveFileDialog("Save As", suggested)
+  let path = saveFileDialog("Save As", suggested, dialogStart(app.currentPath))
   if path.len == 0: return (false, docLabel())
   (doSaveTo(path, text), docLabel())
 
@@ -1808,6 +1840,28 @@ proc jsSetWindowTitle(id: string; req: JsonNode): string =
   setWindowTitle(name)
   "true"
 
+proc jsDocPaths(id: string; req: JsonNode): string =
+  ## docPaths() -> {shown, absolute, folder}: the open document's path three
+  ## ways, for the copy menu on the toolbar. `shown` is the path as the toolbar
+  ## writes it (with the `~`), `absolute` the path in full, and `folder` the
+  ## directory the file sits in, without a trailing separator. All empty when
+  ## nothing is open.
+  if app.currentPath.len == 0:
+    return $ %*{"shown": "", "absolute": "", "folder": ""}
+  $ %*{"shown": displayPath(app.currentPath), "absolute": app.currentPath,
+       "folder": app.currentPath.parentDir()}
+
+proc jsCopyText(id: string; req: JsonNode): string =
+  ## copyText(text) -> {ok}. Put text on the system clipboard natively where the
+  ## platform code for it is in, and report false elsewhere so the page falls
+  ## back to what the engine offers.
+  let text = if req.len > 0 and req[0].kind == JString: req[0].getStr() else: ""
+  when defined(linux):
+    zmClipboardSetText(text.cstring)
+    $ %*{"ok": true}
+  else:
+    $ %*{"ok": false}
+
 proc jsLog(id: string; req: JsonNode): string =
   if req.len > 0 and req[0].kind == JString:
     let msg = req[0].getStr()
@@ -1917,6 +1971,8 @@ proc bindAll(w: Webview) =
   discard w.bind("menuSave", jsMenuSave)
   discard w.bind("menuSaveAs", jsMenuSaveAs)
   discard w.bind("setWindowTitle", jsSetWindowTitle)
+  discard w.bind("docPaths", jsDocPaths)
+  discard w.bind("copyText", jsCopyText)
   discard w.bind("requestExit", jsRequestExit)
   discard w.bind("logMsg", jsLog)
   discard w.bind("historyReset", jsHistoryReset)
@@ -2153,6 +2209,18 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
     $ %*{"content": content}
   discard w.bind("selfTestDisk", jsSelfTestDisk)
 
+  proc jsSelfTestClipboard(id: string; req: JsonNode): string =
+    ## selfTestClipboard() -> {text}. Self-test only: what the system clipboard
+    ## holds right now, read natively, so a copy can be checked end to end.
+    var text = ""
+    when defined(linux):
+      let got = zmClipboardGetText()
+      if not got.isNil:
+        text = $got
+        zmClipboardFree(got)
+    $ %*{"text": text}
+  discard w.bind("selfTestClipboard", jsSelfTestClipboard)
+
   # A binding JS calls once the UI is ready, handing the test results back to Nim.
   proc jsReport(id: string; req: JsonNode): string =
     try:
@@ -2248,6 +2316,28 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           failures.add("the first save did not create " & newPath)
         if st{"written"}.getStr() != "# Created on save\n":
           failures.add("the created file held '" & st{"written"}.getStr() & "'")
+      # The paths the copy menu on the toolbar offers, and the copy itself.
+      let paths = r{"paths"}
+      if paths == nil or paths.kind != JObject or paths{"error"}.getStr().len > 0:
+        failures.add("path-copy self-test did not report" &
+          (if paths != nil and paths{"error"}.getStr().len > 0:
+             ": " & paths{"error"}.getStr() else: ""))
+      else:
+        if paths{"absolute"}.getStr() != newPath:
+          failures.add("docPaths absolute: expected '" & newPath & "', got '" &
+            paths{"absolute"}.getStr() & "'")
+        if paths{"folder"}.getStr() != newPath.parentDir():
+          failures.add("docPaths folder: expected '" & newPath.parentDir() &
+            "', got '" & paths{"folder"}.getStr() & "'")
+        if paths{"shown"}.getStr() != displayPath(newPath):
+          failures.add("docPaths shown: expected '" & displayPath(newPath) &
+            "', got '" & paths{"shown"}.getStr() & "'")
+        when defined(linux):
+          if not paths{"copied"}.getBool():
+            failures.add("copyText did not report success")
+          if paths{"readBack"}.getStr() != "zm-clip-check":
+            failures.add("the clipboard holds '" & paths{"readBack"}.getStr() &
+              "' after copying 'zm-clip-check'")
       # Reloading from disk, and saving onto a file changed underneath us.
       let disk = r{"disk"}
       if disk == nil or disk.kind != JObject or disk{"error"}.getStr().len > 0:
@@ -2360,8 +2450,8 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
         wantView("emptyFile", "text",
           "a file with nothing in it did not come up in Text")
         wantView("emptyPicked", "split", "clicking the Split view button")
-        wantView("emptyRemembered", "split",
-          "an empty file did not reopen in the view it was left in")
+        wantView("emptyRemembered", "text",
+          "an empty file reopened in a remembered view instead of Text")
         wantView("emptyTrackingOff", "text",
           "with the remembering switched off, an empty file did not come up in Text")
         wantView("unknown", "preview",
@@ -2393,8 +2483,11 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           failures.add("a file opened in Preview was not remembered as Preview")
         if recentView(saved.recentFiles, linkB) != some(vmSplit):
           failures.add("the view picked by hand was not written against the open file")
-        if recentView(saved.recentFiles, emptyPath) != some(vmSplit):
-          failures.add("an empty file did not keep the view it was switched to")
+        # The empty file was switched to Split and then reopened; the reopen came
+        # up in Text, as every empty file does, and that is what it is remembered
+        # in now: the view a file was last actually in, not one it could not use.
+        if recentView(saved.recentFiles, emptyPath) != some(vmText):
+          failures.add("reopening an empty file did not record Text as its view")
         # The hand-picked fallback is the last view actually chosen - never one a
         # file was merely reopened in, and never one the divider reported back.
         if saved.view != vmSplit:
@@ -2565,6 +2658,14 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           // Read it back now: a later step deliberately rewrites this file.
           startup.written = (await window.selfTestDisk("")).content;
         } catch (e) { startup.error = String(e); }
+        // The paths the toolbar's copy menu offers for that document, and one
+        // copy put on the clipboard and read straight back off it.
+        var paths = {};
+        try {
+          paths = await window.docPaths();
+          paths.copied = !!((await window.copyText("zm-clip-check")).ok);
+          paths.readBack = (await window.selfTestClipboard()).text;
+        } catch (e) { paths.error = String(e); }
         // Reloading from disk (F5) and saving onto a file somebody else has
         // changed. Both prompts are answered from the script in Nim: no, then
         // yes for the reload; cancel, then overwrite for the save.
@@ -2762,8 +2863,9 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           // remembered about a file beats what is in it.
           views.emptyPicked = await window.__zm.pickView("split");
           // Move the hand-picked view somewhere else first, on a different file,
-          // so reopening the empty one can only land on Split by remembering it:
-          // neither the hand pick nor the empty-document rule would say Split.
+          // so that nothing but the empty-document rule can account for what the
+          // empty file reopens in: it was left in Split, and the hand pick is
+          // Text, yet an empty file comes up in Text whatever was remembered.
           var ob0 = await window.openPath(false, "", window.__zmLinkB);
           if (ob0 && ob0.opened) await window.__zm.loadOpened(ob0);
           await window.__zm.pickView("text");
@@ -2921,10 +3023,10 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           ind.savedPref = kept.pref;
           ind.savedWidth = kept.width;
         } catch (e) { ind.error = String(e); }
-        await window.selfTestReport({ html: html, view: view, editBold: ed.text, undoText: undoText, dropText: dropText, dropUri: dropUri, dropFile: dropFile, staleOk: staleOk, find: fr, img: img, startup: startup, disk: disk, nav: nav, hint: hint, recent: recent, views: views, tab: tab, indent: ind });
+        await window.selfTestReport({ html: html, view: view, editBold: ed.text, undoText: undoText, dropText: dropText, dropUri: dropUri, dropFile: dropFile, staleOk: staleOk, find: fr, img: img, startup: startup, paths: paths, disk: disk, nav: nav, hint: hint, recent: recent, views: views, tab: tab, indent: ind });
       } catch (err) {
         try { window.logMsg('driver error: ' + err); } catch (x) {}
-        await window.selfTestReport({ html: '', view: '', editBold: '', undoText: '', dropText: '', dropUri: '', dropFile: '', staleOk: false, find: { error: 'driver aborted' }, img: { error: 'driver aborted' }, startup: { error: 'driver aborted' }, disk: { error: 'driver aborted' }, nav: { error: 'driver aborted' }, hint: { error: 'driver aborted' }, recent: { error: 'driver aborted' }, views: { error: 'driver aborted' }, tab: { error: 'driver aborted' }, indent: { error: 'driver aborted' } });
+        await window.selfTestReport({ html: '', view: '', editBold: '', undoText: '', dropText: '', dropUri: '', dropFile: '', staleOk: false, find: { error: 'driver aborted' }, img: { error: 'driver aborted' }, startup: { error: 'driver aborted' }, paths: { error: 'driver aborted' }, disk: { error: 'driver aborted' }, nav: { error: 'driver aborted' }, hint: { error: 'driver aborted' }, recent: { error: 'driver aborted' }, views: { error: 'driver aborted' }, tab: { error: 'driver aborted' }, indent: { error: 'driver aborted' } });
       }
     });
   })();

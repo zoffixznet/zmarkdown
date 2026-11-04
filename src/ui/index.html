@@ -103,6 +103,14 @@
     <span class="doc-title" id="doc-title">Untitled</span>
   </div>
 
+  <!-- Right-clicking the path in the toolbar offers it three ways. Placed by JS
+       at the pointer, so it opens where the click was. -->
+  <div class="menu path-menu" id="path-menu" role="menu" aria-label="Copy the document's path">
+    <button data-copy="shown" role="menuitem">Copy path</button>
+    <button data-copy="absolute" role="menuitem">Copy absolute path</button>
+    <button data-copy="folder" role="menuitem">Copy folder path</button>
+  </div>
+
   <!-- Find / replace. Docked under the toolbar so it never covers the text it
        is searching. The replace row is revealed by the twisty (or Ctrl+H). -->
   <div id="findbar" hidden role="search" aria-label="Find and replace">

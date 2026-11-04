@@ -156,12 +156,14 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
   in Text reopens in Text. The view is remembered per file, alongside the recent files
   list, so it survives closing the app and is shared between open windows.
 
+  A file with nothing in it is the exception: it always opens in **Text**, ready to type
+  into, whatever view it was last in. There is nothing to preview, and an empty file is
+  nearly always one you just made, or just emptied, in order to write in it.
+
   A file you have never opened has no view of its own. One with something in it opens in
-  **Preview**, since opening a document is far more often reading it than writing it. One
-  with nothing in it opens in **Text**, ready to type into: there is nothing to preview,
-  and an empty file is nearly always one you just made in order to write in it. Files you
-  opened with an earlier version count as never opened, having been remembered by name but
-  not by view; each picks its view up again the first time you open it from here on.
+  **Preview**, since opening a document is far more often reading it than writing it. Files
+  you opened with an earlier version count as never opened, having been remembered by name
+  but not by view; each picks its view up again the first time you open it from here on.
 
   The same goes for a document with no file behind it yet — starting the app with nothing
   to open, **File > New**, or a name you passed on the command line for a file that does
@@ -216,8 +218,9 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
   that is exceeded are the oldest edits dropped.
 - **Files.** **Ctrl+N** new, **Ctrl+Shift+N** new window, **Ctrl+O** open, **Ctrl+S** save,
   **Ctrl+Shift+S** save as, **F5** refresh. The File menu has the same actions plus the
-  recent files, Settings, and Exit. If you have unsaved changes when starting a new document,
-  opening a file, or exiting, a prompt lets you save, discard, or cancel.
+  recent files, Settings, and Exit. Open and Save As start in the folder of the document you
+  are reading, so sibling files are a click away. If you have unsaved changes when starting
+  a new document, opening a file, or exiting, a prompt lets you save, discard, or cancel.
 - **Refresh (F5).** Re-reads the open file, so a document that changed underneath you — a
   branch checkout, another editor, a script that wrote it — can be picked up without
   reopening it. Your place in the text is kept rather than jumping back to the top. If the
@@ -290,6 +293,8 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
   your home directory are written with a `~`. When the toolbar is too narrow for the whole
   path it is trimmed from the left, so the end of the path survives longest — a very narrow
   window can still trim the file name itself, and hovering shows the path in full.
+  Right-click the path to copy it as shown, as an absolute path, or as the folder the file
+  is in; the text can also be selected with the mouse and copied directly.
 - **Settings.** File > Settings sets the font, font color, and background color, applied to
   both panes, what the Tab key inserts and how wide a level of indentation is, and whether
   recently opened files are remembered. Your choices persist between runs.

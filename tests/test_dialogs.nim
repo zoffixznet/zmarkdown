@@ -1,4 +1,5 @@
 import std/unittest
+import std/os
 import "../src/core/dialogs"
 
 # The prompts themselves need a person in front of them, but the mapping from a
@@ -34,3 +35,17 @@ suite "refresh-over-unsaved-changes answers":
   test "an unexpected answer never throws the changes away":
     for code in [-1, 3, 99]:
       check refreshChoiceOf(code) == rcCancel
+
+suite "where the file dialogs start":
+  test "no document yet leaves the dialog to its own default":
+    check dialogStart("") == ""
+
+  test "an open document starts the dialog in its own folder":
+    check dialogStart("/a/b/c.md") == "/a/b/"
+
+  test "a bare name has no folder to start in":
+    check dialogStart("c.md") == ""
+
+  test "the folder is written with the separator this system uses":
+    let got = dialogStart("notes" / "today" / "plan.md")
+    check got == "notes" / "today" & $DirSep
