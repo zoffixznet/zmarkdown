@@ -300,6 +300,75 @@ extern "C" void zmForceCpuRendering(void* window) {
     g_object_set(G_OBJECT(s), "enable-2d-canvas-acceleration", FALSE, NULL);
 }
 
+/* The engine's context menu, with the browser taken out of it. WebKit builds
+   its menu from what is under the pointer; over nothing in particular that is
+   the page's navigation - Back, Forward, Stop, Reload - which means nothing in
+   an application that is one page set from memory (Reload leaves a blank
+   window), and over a link or a picture it offers to open or download them in
+   the engine, which is not where documents are opened here. Those items go;
+   what is left is editing, copying, and spelling, which are worth keeping. A
+   menu with nothing left in it is not shown at all. */
+static gboolean zm_is_browser_item(WebKitContextMenuItem* item) {
+  switch (webkit_context_menu_item_get_stock_action(item)) {
+    case WEBKIT_CONTEXT_MENU_ACTION_GO_BACK:
+    case WEBKIT_CONTEXT_MENU_ACTION_GO_FORWARD:
+    case WEBKIT_CONTEXT_MENU_ACTION_STOP:
+    case WEBKIT_CONTEXT_MENU_ACTION_RELOAD:
+    case WEBKIT_CONTEXT_MENU_ACTION_OPEN_LINK:
+    case WEBKIT_CONTEXT_MENU_ACTION_OPEN_LINK_IN_NEW_WINDOW:
+    case WEBKIT_CONTEXT_MENU_ACTION_DOWNLOAD_LINK_TO_DISK:
+    case WEBKIT_CONTEXT_MENU_ACTION_OPEN_IMAGE_IN_NEW_WINDOW:
+    case WEBKIT_CONTEXT_MENU_ACTION_DOWNLOAD_IMAGE_TO_DISK:
+    case WEBKIT_CONTEXT_MENU_ACTION_OPEN_FRAME_IN_NEW_WINDOW:
+    case WEBKIT_CONTEXT_MENU_ACTION_OPEN_VIDEO_IN_NEW_WINDOW:
+    case WEBKIT_CONTEXT_MENU_ACTION_OPEN_AUDIO_IN_NEW_WINDOW:
+    case WEBKIT_CONTEXT_MENU_ACTION_DOWNLOAD_VIDEO_TO_DISK:
+    case WEBKIT_CONTEXT_MENU_ACTION_DOWNLOAD_AUDIO_TO_DISK:
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+static gboolean zm_on_context_menu(WebKitWebView* view, WebKitContextMenu* menu,
+                                   GdkEvent* event, WebKitHitTestResult* hit,
+                                   gpointer data) {
+  /* Work from a copy of the item list: removing while walking the live one
+     would pull the list out from under the walk. */
+  GList* items = g_list_copy(webkit_context_menu_get_items(menu));
+  for (GList* l = items; l; l = l->next) {
+    WebKitContextMenuItem* item = WEBKIT_CONTEXT_MENU_ITEM(l->data);
+    if (!webkit_context_menu_item_is_separator(item) && zm_is_browser_item(item))
+      webkit_context_menu_remove(menu, item);
+  }
+  g_list_free(items);
+  /* Taking items out can leave separators doubled up or at the edges. */
+  gboolean changed = TRUE;
+  while (changed) {
+    changed = FALSE;
+    items = g_list_copy(webkit_context_menu_get_items(menu));
+    WebKitContextMenuItem* prev = NULL;
+    for (GList* l = items; l && !changed; l = l->next) {
+      WebKitContextMenuItem* item = WEBKIT_CONTEXT_MENU_ITEM(l->data);
+      gboolean sep = webkit_context_menu_item_is_separator(item);
+      gboolean edge = (l->prev == NULL) || (l->next == NULL);
+      if (sep && (edge || (prev && webkit_context_menu_item_is_separator(prev)))) {
+        webkit_context_menu_remove(menu, item);
+        changed = TRUE;
+      }
+      prev = item;
+    }
+    g_list_free(items);
+  }
+  /* TRUE stops the menu from being shown; nothing is left to show. */
+  return webkit_context_menu_get_n_items(menu) == 0;
+}
+extern "C" void zmSetupContextMenu(void* window) {
+  if (!window) return;
+  GtkWidget* child = gtk_bin_get_child(GTK_BIN(window));
+  if (!child || !WEBKIT_IS_WEB_VIEW(child)) return;
+  g_signal_connect(child, "context-menu", G_CALLBACK(zm_on_context_menu), NULL);
+}
+
 /* The system clipboard, written natively: the page's own clipboard API is
    gated behind permissions and a secure context, neither of which an embedded
    page from no origin reliably has, and this is the one copy that must simply
@@ -330,6 +399,7 @@ extern "C" int zmWebKitAtLeast(int major, int minor) {
   proc zmGetWinH(): cint {.importc, nodecl.}
   proc zmGetWinMax(): cint {.importc, nodecl.}
   proc zmSetupDrop(widget, cb: pointer) {.importc, nodecl.}
+  proc zmSetupContextMenu(window: pointer) {.importc, nodecl.}
   proc zmProbeAccelInline(outBuf: cstring; cap: cint): cint {.importc, nodecl.}
   proc zmForceCpuRendering(win: pointer) {.importc, nodecl.}
   proc zmWebKitAtLeast(major, minor: cint): cint {.importc, nodecl.}
@@ -621,10 +691,17 @@ proc buildPage(): string =
   ## Inline the fonts into the CSS, then the CSS and JS into the HTML. The result
   ## is a single self-contained document with no external references.
   let css = uiCss.replace("/* FONT_FACES */", buildFontFaces())
+  # What the page needs to know about the platform before its own script runs.
+  # On Linux the engine's right-click menu is filtered natively (see
+  # zmSetupContextMenu), so the page leaves it alone there; elsewhere the page
+  # has to keep the engine's navigation menu off blank areas itself.
+  let platformFacts = "window.__zmNativeMenu=" &
+    (when defined(linux): "true" else: "false") & ";"
   result = "<!doctype html><html><head><meta charset=\"utf-8\">" &
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" &
     "<style>" & css & "</style></head><body>" &
     uiHtml &
+    "<script>" & platformFacts & "</script>" &
     "<script>" & uiJs & "</script>" &
     "</body></html>"
 
@@ -2072,6 +2149,9 @@ proc setupWindow(debug: bool): Webview =
     if dropWin != nil:
       zmSetupDrop(dropWin, cast[pointer](onNativeDrop))
       vlog("native file-drop handler installed")
+      # And take the browser out of the engine's right-click menu: Back,
+      # Forward, Stop and Reload belong to a web page, not to this window.
+      zmSetupContextMenu(dropWin)
     else:
       vlog("native file-drop: no window handle")
 

@@ -241,6 +241,11 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
   it. A link to a heading in the same document (`[see below](#build-from-source)`) scrolls
   there. Links to programs and installers are refused rather than opened: clicking a link
   in a document somebody else wrote should never be able to start something.
+- **Copying from the preview.** Select text in the rendered pane and copy it, and the
+  clipboard gets the document's own markup, not this window's rendering of it: a heading is
+  a heading, a list is a list, a code block is a code block, with none of the fonts and
+  colours of the preview attached. Pasted into a mail or chat editor, it comes out in that
+  editor's own style. The plain text goes along with it for anything that only takes text.
 - **Back and forward.** The two arrows beside the view buttons walk the documents you have
   opened this session, the way a browser's do — so following a link into another file and
   then coming back is two clicks, not a trip through the open dialog. **Alt+Left** and

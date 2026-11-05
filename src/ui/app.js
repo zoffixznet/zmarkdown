@@ -464,6 +464,79 @@
   document.addEventListener("contextmenu", (ev) => {
     if (!pathMenu.contains(ev.target)) closePathMenu();
   });
+
+  // Copying from the preview puts the document's own markup on the clipboard,
+  // not the engine's rendering of it. Left to itself the engine serializes the
+  // selection with every computed style written out inline - this page's
+  // fonts, colours and code-box styling, some of it as stylesheet variables
+  // that mean nothing anywhere else - and a rich editor on the receiving end
+  // makes what it can of that. The clipboard gets the rendered HTML as the
+  // document wrote it instead, with the ids and classes this page added for
+  // its own purposes taken off, so a heading pastes as a heading and a list as
+  // a list in the receiving editor's own style; and the plain text of it, for
+  // everything that only takes text.
+  document.addEventListener("copy", (ev) => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !ev.clipboardData) return;
+    if (!preview.contains(sel.anchorNode) || !preview.contains(sel.focusNode)) return;
+    const range = sel.getRangeAt(0);
+    let fragment = range.cloneContents();
+    // A range clones only what is inside it, so a selection within one code
+    // block comes back as bare text. Wrap it in the elements it was selected
+    // from, up to the preview itself, so the structure travels with it.
+    let el = range.commonAncestorContainer;
+    if (el.nodeType !== Node.ELEMENT_NODE) el = el.parentElement;
+    while (el && el !== preview && preview.contains(el)) {
+      const shell = el.cloneNode(false);
+      shell.appendChild(fragment);
+      fragment = shell;
+      el = el.parentElement;
+    }
+    const box = document.createElement("div");
+    box.appendChild(fragment);
+    for (const node of box.querySelectorAll("*")) {
+      node.removeAttribute("class");
+      node.removeAttribute("id");
+      for (const a of Array.from(node.attributes)) {
+        if (a.name.startsWith("data-")) node.removeAttribute(a.name);
+      }
+    }
+    // A code block names a monospace face outright: an editor that keeps
+    // styles then shows it in one, rather than in whatever its page's default
+    // for <pre> happens to be.
+    for (const pre of box.querySelectorAll("pre")) {
+      if (!pre.style.fontFamily) {
+        pre.style.fontFamily =
+          "ui-monospace, 'DejaVu Sans Mono', Menlo, Consolas, 'Liberation Mono', monospace";
+      }
+    }
+    ev.clipboardData.setData("text/html", box.innerHTML);
+    ev.clipboardData.setData("text/plain", sel.toString());
+    ev.preventDefault();
+  });
+
+  // The engine's own right-click menu is only ever useful over something: text
+  // being edited, a link or a picture, or a selection in the preview to copy.
+  // Anywhere else it offers the page's navigation - Back, Forward, Stop,
+  // Reload - which means nothing in a window that is one page set from memory
+  // (Reload would leave it blank). On Linux the native side takes those items
+  // out of every menu the engine builds, and shows nothing when nothing is
+  // left, so the page stays out of it there: a debug build keeps its Inspect
+  // Element that way. Elsewhere the page has to keep the engine's menu off
+  // the blank spots itself.
+  const TEXT_INPUT_TYPES = ["", "text", "search", "number", "url", "email", "tel", "password"];
+  document.addEventListener("contextmenu", (ev) => {
+    if (window.__zmNativeMenu || ev.defaultPrevented) return;
+    const t = ev.target;
+    if (!(t instanceof Element)) return;
+    if (t.closest("textarea, [contenteditable]")) return;
+    const input = t.closest("input");
+    if (input && TEXT_INPUT_TYPES.includes(input.getAttribute("type") || "")) return;
+    if (t.closest("a[href], img")) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && preview.contains(t)) return;
+    ev.preventDefault();
+  });
   window.addEventListener("blur", closePathMenu);
   window.addEventListener("resize", closePathMenu);
 
