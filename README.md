@@ -246,6 +246,10 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
   a heading, a list is a list, a code block is a code block, with none of the fonts and
   colours of the preview attached. Pasted into a mail or chat editor, it comes out in that
   editor's own style. The plain text goes along with it for anything that only takes text.
+- **Tab skips the links in the preview.** Links in the rendered pane are for clicking, so
+  Tab and Shift+Tab pass over them and move between the app's own controls instead. A Tab
+  that slips out on the way to Alt+Tab no longer jumps the page to the next link and loses
+  your place.
 - **Back and forward.** The two arrows beside the view buttons walk the documents you have
   opened this session, the way a browser's do — so following a link into another file and
   then coming back is two clicks, not a trip through the open dialog. **Alt+Left** and

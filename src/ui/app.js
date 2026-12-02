@@ -104,6 +104,7 @@
       // a construct that renders the same).
       if (html !== lastRenderedHtml) {
         reading.innerHTML = html;
+        keepOutOfTabOrder(reading);
         lastRenderedHtml = html;
         hydration = hydrateImages();
         // The rebuild threw away any search marks; put them back.
@@ -115,6 +116,25 @@
         '<div class="render-error">Preview failed: ' + escapeHtml(String(e)) + "</div>";
       lastRenderedHtml = null; // never matches, so the next render repaints
     }
+  }
+
+  // The links in the preview (and anything else in a document that could take
+  // focus) are for the mouse, not stops for Tab. The preview is for reading and
+  // copying from, and a Tab pressed there is nearly always a slip on the way to
+  // Alt+Tab: left in the tab order, the next link after wherever the mouse last
+  // pressed would take focus and scroll the page to itself, losing your place.
+  // Taken out of the order, clicking them works exactly as before, and Tab moves
+  // between the app's own controls only, from wherever focus happens to be.
+  // Code blocks and tables are on the list because they scroll sideways: the
+  // engine behind WebView2 makes a scrolling box a Tab stop of its own when
+  // nothing inside it can take focus, unless it is marked -1 like the rest.
+  // Links inside an SVG are listed apart because theirs is an xlink:href,
+  // which a plain [href] does not match.
+  const PREVIEW_FOCUSABLE = "a[href], area[href], svg a, button, input, select, " +
+    "textarea, summary, iframe, audio[controls], video[controls], [tabindex], " +
+    "[contenteditable], pre, table";
+  function keepOutOfTabOrder(root) {
+    for (const el of root.querySelectorAll(PREVIEW_FOCUSABLE)) el.tabIndex = -1;
   }
 
   function scheduleRender() {
@@ -451,7 +471,7 @@
       ev.preventDefault();
       const step = ev.key === "ArrowDown" ? 1 : -1;
       rows[(at + step + rows.length) % rows.length].focus();
-    } else if (ev.key === "Tab") {
+    } else if (isTabKey(ev)) {
       // The menu is modal in spirit: leaving it closes it.
       closePathMenu();
     }
@@ -471,10 +491,10 @@
   // fonts, colours and code-box styling, some of it as stylesheet variables
   // that mean nothing anywhere else - and a rich editor on the receiving end
   // makes what it can of that. The clipboard gets the rendered HTML as the
-  // document wrote it instead, with the ids and classes this page added for
-  // its own purposes taken off, so a heading pastes as a heading and a list as
-  // a list in the receiving editor's own style; and the plain text of it, for
-  // everything that only takes text.
+  // document wrote it instead, with the ids, classes and tab stops this page
+  // added for its own purposes taken off, so a heading pastes as a heading and
+  // a list as a list in the receiving editor's own style; and the plain text of
+  // it, for everything that only takes text.
   document.addEventListener("copy", (ev) => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !ev.clipboardData) return;
@@ -497,6 +517,7 @@
     for (const node of box.querySelectorAll("*")) {
       node.removeAttribute("class");
       node.removeAttribute("id");
+      node.removeAttribute("tabindex");
       for (const a of Array.from(node.attributes)) {
         if (a.name.startsWith("data-")) node.removeAttribute(a.name);
       }
@@ -1695,6 +1716,13 @@
     }
   });
 
+  // The Tab key, however the engine names it. WebKitGTK reports Shift+Tab with
+  // key "Unidentified" (GTK hands it over as a key of its own, ISO_Left_Tab),
+  // so there the physical key's code is the part to go by.
+  function isTabKey(ev) {
+    return ev.key === "Tab" || (ev.key === "Unidentified" && ev.code === "Tab");
+  }
+
   // Tab in the editor is a character, not a way out of it: this is where you
   // write, and a key that indents everywhere else must not be the one key that
   // jumps to the toolbar instead. Shift+Tab takes one level of indentation back
@@ -1716,7 +1744,7 @@
       if (settingsOverlay.hidden && !find.open) tabLeavesEditor = true;
       return;
     }
-    if (ev.key !== "Tab") { tabLeavesEditor = false; return; }
+    if (!isTabKey(ev)) { tabLeavesEditor = false; return; }
     // Ctrl+Tab belongs to whatever is holding the window; never swallow it.
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (tabLeavesEditor) { tabLeavesEditor = false; return; }

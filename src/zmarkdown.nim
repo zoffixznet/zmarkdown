@@ -2590,6 +2590,9 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
         if tb{"outdented"}.getStr() != "abc":
           failures.add("Shift+Tab did not take the indentation off (got '" &
             tb{"outdented"}.getStr() & "')")
+        if tb{"outdentedGtk"}.getStr() != "abc":
+          failures.add("Shift+Tab as WebKitGTK reports it did not take the indentation off (got '" &
+            tb{"outdentedGtk"}.getStr() & "')")
         if tb{"block"}.getStr() != "\ta\n\tb\n":
           failures.add("Tab over a selected block did not indent every line (got '" &
             tb{"block"}.getStr() & "')")
@@ -2597,6 +2600,23 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           failures.add("Escape then Tab did not give the editor's focus up")
         if tb{"afterEscape"}.getStr() != "abc":
           failures.add("Escape then Tab typed a tab instead of moving focus")
+        # ...and the preview's links are not stops for Tab at all.
+        if tb{"previewLinks"}.getInt() < 2:
+          failures.add("the preview Tab self-test rendered " & $tb{"previewLinks"}.getInt() &
+            " links instead of 2")
+        if tb{"previewBlocks"}.getInt() < 1:
+          failures.add("the preview Tab self-test rendered no code block")
+        if tb{"previewInTabOrder"}.getInt() != 0:
+          failures.add($tb{"previewInTabOrder"}.getInt() &
+            " link(s) or code block(s) in the preview were left in the tab order, " &
+            "where Tab jumps the page to them")
+        let copied = tb{"copiedHtml"}.getStr()
+        if not copied.contains("<a "):
+          failures.add("copying a paragraph from the preview carried no link markup (got '" &
+            copied & "')")
+        if copied.contains("tabindex"):
+          failures.add("copying from the preview carried the page's tab stops along (got '" &
+            copied & "')")
       # Tabs or spaces: the setting, the auto-detection, and the toolbar toggle.
       let ind = r{"indent"}
       if ind == nil or ind.kind != JObject or ind{"error"}.getStr().len > 0:
@@ -3031,6 +3051,14 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           pressTab(true);
           await new Promise(function (r) { setTimeout(r, 400); });
           tab.outdented = edTab.value;
+          // WebKitGTK reports Shift+Tab as key "Unidentified" with code "Tab";
+          // it has to outdent all the same.
+          await window.__zm.setEditor("\tabc");
+          edTab.setSelectionRange(2, 2);
+          edTab.dispatchEvent(new KeyboardEvent("keydown",
+            { key: "Unidentified", code: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+          await new Promise(function (r) { setTimeout(r, 400); });
+          tab.outdentedGtk = edTab.value;
           await window.__zm.setEditor("a\nb\n");
           edTab.setSelectionRange(0, 3);
           pressTab(false);
@@ -3045,6 +3073,27 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           tab.escapes = !pressTab(false);
           await new Promise(function (r) { setTimeout(r, 300); });
           tab.afterEscape = edTab.value;
+          // The preview's links are for clicking, not stops for Tab: every one
+          // is out of the tab order, and none of that rides along on a copy.
+          window.__zm.findClose();
+          window.__zm.setView("preview");
+          await window.__zm.setEditor("[one](https://example.com/1) and [two](https://example.com/2)\n\n    a code block\n");
+          var rdTab = document.getElementById("reading");
+          var stops = Array.from(rdTab.querySelectorAll("a[href], pre"));
+          tab.previewLinks = rdTab.querySelectorAll("a[href]").length;
+          tab.previewBlocks = rdTab.querySelectorAll("pre").length;
+          tab.previewInTabOrder = stops.filter(function (el) { return el.tabIndex >= 0; }).length;
+          var paraTab = rdTab.querySelector("p");
+          var rngTab = document.createRange();
+          rngTab.selectNodeContents(paraTab);
+          var selTab = window.getSelection();
+          selTab.removeAllRanges();
+          selTab.addRange(rngTab);
+          var dtTab = new DataTransfer();
+          document.dispatchEvent(new ClipboardEvent("copy",
+            { clipboardData: dtTab, bubbles: true, cancelable: true }));
+          tab.copiedHtml = dtTab.getData("text/html");
+          selTab.removeAllRanges();
         } catch (e) { tab.error = String(e); }
         // What Tab puts in: the setting, what the document itself says, and the
         // toolbar button that flips it for the document in front of you.
