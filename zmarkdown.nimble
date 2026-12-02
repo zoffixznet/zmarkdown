@@ -1,6 +1,6 @@
 # Package
 
-version       = "1.9.1"
+version       = "1.9.2"
 author        = "Zoffix Znet"
 description    = "A small, fast desktop markdown editor and viewer"
 license        = "MIT"

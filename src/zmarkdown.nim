@@ -11,7 +11,7 @@ import std/osproc
 import std/streams
 import std/strtabs
 
-const AppVersion = "1.9.1"
+const AppVersion = "1.9.2"
 
 import webview
 
