@@ -748,6 +748,14 @@ var spawnedChildren: seq[Process]
   ## desktop's own openers - kept only so one that has since finished can be let
   ## go of rather than left unreaped.
 
+var recordSpawns = false
+  ## Self-test only. When set, `spawnWindow` writes down the command line it was
+  ## handed in `spawnLog` instead of starting anything: the headless run has to
+  ## prove that a middle-click on a link asks for a new window on the right file,
+  ## and a real second window would outlive the test and sit on the screen of
+  ## whoever ran it. Nothing but runSelfTest ever sets it.
+var spawnLog: seq[seq[string]]
+
 proc reapSpawnedChildren() =
   for p in spawnedChildren.mitems:
     var finished = true
@@ -770,7 +778,7 @@ var watchdogThread: Thread[void]
 proc watchdogProc() {.thread.} =
   ## Terminate the webview if the self-test UI never reports within the timeout,
   ## so CI cannot hang. Touches only the atomic flag and the webview pointer.
-  for _ in 0 ..< 400:  # up to ~20s in 50ms slices, so shutdown stays prompt
+  for _ in 0 ..< 800:  # up to ~40s in 50ms slices, so shutdown stays prompt
     sleep(50)
     if wdDone.load(): return
   try: discard wdWebview.terminate() except CatchableError: discard
@@ -887,10 +895,17 @@ proc navRecord(path: string) =
   vlog("history: " & $(app.nav.position + 1) & " of " & $app.nav.len)
 
 proc navJson(): JsonNode =
-  %*{"canBack": app.nav.canBack, "canForward": app.nav.canForward}
+  ## What every response that can move the chain carries back to the page:
+  ## whether each arrow has anywhere to go, and `entry`, the id of the visit now
+  ## on show (0 when the chain is empty). The page remembers where you were in a
+  ## document against that id, which is how Back puts you back where you left
+  ## off - and since a fresh open is always a fresh id, how a link, Open, or a
+  ## recent file still starts at the top.
+  %*{"canBack": app.nav.canBack, "canForward": app.nav.canForward,
+     "entry": app.nav.currentId}
 
 proc jsNavState(id: string; req: JsonNode): string =
-  ## navState() -> {canBack, canForward}
+  ## navState() -> {canBack, canForward, entry}
   $ navJson()
 
 # ---- JSON helpers for the bridge -------------------------------------------
@@ -1229,9 +1244,10 @@ proc jsLoadInitialState(id: string; req: JsonNode): string =
   result = $ st.toJson()
 
 proc jsStartupFile(id: string; req: JsonNode): string =
-  ## startupFile() -> {path, text, title, created}. The file passed on the
-  ## command line (e.g. opened from the file manager), read and ready for the
-  ## editor, or `{path: ""}` when there was none.
+  ## startupFile() -> {path, text, title, created, view, canBack, canForward,
+  ## entry}. The file passed on the command line (e.g. opened from the file
+  ## manager), read and ready for the editor, or `{path: ""}` when there was
+  ## none.
   ##
   ## A path that does not exist yet is not an error: the editor opens empty
   ## under that name and the file is written on the first save, so
@@ -1253,8 +1269,10 @@ proc jsStartupFile(id: string; req: JsonNode): string =
     setCurrentFile(path)
     navRecord(path)
     logLine("new file " & path & " (written on the first save)")
-    return $ %*{"path": path, "text": "", "title": docLabel(),
-                "created": true, "view": $app.currentView}
+    var res = %*{"path": path, "text": "", "title": docLabel(),
+                 "created": true, "view": $app.currentView}
+    for k, v in navJson(): res[k] = v
+    return $ res
   readStartupFile(path)
   if app.startupError.len > 0:
     logLine("open failed (" & path & "): " & app.startupError)
@@ -1267,8 +1285,12 @@ proc jsStartupFile(id: string; req: JsonNode): string =
   setCurrentFile(path)
   navRecord(path)
   logLine("opened " & path)
-  $ %*{"path": path, "text": app.startupText, "title": docLabel(),
-       "created": false, "view": $app.currentView}
+  # The chain's first entry, so its id reaches the page along with the text and
+  # the first document's place can be remembered like any other's.
+  var res = %*{"path": path, "text": app.startupText, "title": docLabel(),
+               "created": false, "view": $app.currentView}
+  for k, v in navJson(): res[k] = v
+  $ res
 
 proc jsPersistState(id: string; req: JsonNode): string =
   ## persistState(view, ratio). Called when the user switches view by hand or
@@ -1504,7 +1526,8 @@ proc guardUnsaved(dirty: bool, text: string): bool =
     false
 
 proc jsMenuOpen(id: string; req: JsonNode): string =
-  ## menuOpen(dirty, text) -> {opened, text, title, canBack, canForward}
+  ## menuOpen(dirty, text) -> {opened, text, title, view, canBack, canForward,
+  ## entry}
   let dirty = req.len > 0 and req[0].kind == JBool and req[0].getBool()
   let text = if req.len > 1: req[1].getStr() else: ""
   if not guardUnsaved(dirty, text):
@@ -1543,6 +1566,10 @@ proc spawnWindow(args: seq[string]; detach: bool): tuple[ok: bool, error: string
   ## way. `detach` puts it in a process group of its own, out of reach of the
   ## terminal's Ctrl+C and hangup; without it the child stays in this process's
   ## group and shares its fate at the terminal.
+  if recordSpawns:
+    spawnLog.add(args)
+    vlog("self-test: a window would be started with " & $args)
+    return (true, "")
   var exe = ""
   try:
     exe = getAppFilename()
@@ -1597,9 +1624,9 @@ proc openedJson(r: tuple[opened: bool, text, title: string]): JsonNode =
   for k, v in navJson(): result[k] = v
 
 proc jsOpenPath(id: string; req: JsonNode): string =
-  ## openPath(dirty, currentText, path) -> {opened, text, title, canBack,
-  ## canForward}. Opens a specific file (a drag-and-drop, a row of the recent
-  ## files list) through the same guard and read path as Open.
+  ## openPath(dirty, currentText, path) -> {opened, text, title, view, canBack,
+  ## canForward, entry}. Opens a specific file (a drag-and-drop, a row of the
+  ## recent files list) through the same guard and read path as Open.
   let dirty = req.len > 0 and req[0].kind == JBool and req[0].getBool()
   let curText = if req.len > 1: req[1].getStr() else: ""
   let path = if req.len > 2 and req[2].kind == JString: req[2].getStr() else: ""
@@ -1691,19 +1718,42 @@ func linkPathOf(href: string): string =
   let q = result.find('?')
   if q >= 0: result = result[0 ..< q]
 
-proc jsOpenLink(id: string; req: JsonNode): string =
-  ## openLink(dirty, currentText, href) -> {kind, opened, text, title, canBack,
-  ## canForward}. A link clicked in the rendered preview.
+proc openLinkedInNewWindow(target: string): JsonNode =
+  ## Start another window on a linked document, the way a browser opens a link
+  ## in a new tab. This window is not touched at all - not its document, not
+  ## where it is scrolled to, not its back and forward chain - which is also
+  ## why no unsaved-changes prompt is needed: nothing here is being put away.
+  ## The new window is given this run's switches and the one file, behind `--`
+  ## should its name start with a dash, and is detached like Ctrl+Shift+N's.
+  let r = spawnWindow(windowArgs(launchFlags, target), detach = true)
+  if r.ok:
+    logLine("opened " & target & " in a new window")
+    return %*{"kind": "window"}
+  logLine("could not open a new window for " & target & ": " & r.error)
+  errorDialog("New window failed",
+    "A second ZMarkdown window could not be started for:\n" & target &
+    "\n\n" & r.error)
+  %*{"kind": "none"}
+
+proc followLinkTarget(href: string; inNewWindow: bool;
+                      dirty = false; curText = ""): JsonNode =
+  ## Where a link clicked in the rendered preview leads, and going there.
   ##
   ## `kind` is "external" when it went to the desktop, "opened" when the linked
-  ## document is now the open one, and "none" when nothing happened. A relative
-  ## link resolves against the folder the current document lives in, which is
-  ## what makes a repository's README reach the files it points at.
-  let dirty = req.len > 0 and req[0].kind == JBool and req[0].getBool()
-  let curText = if req.len > 1: req[1].getStr() else: ""
-  let href = if req.len > 2 and req[2].kind == JString: req[2].getStr().strip() else: ""
+  ## document is now the open one, "window" when it was opened in a new window
+  ## instead, and "none" when nothing happened. A relative link resolves
+  ## against the folder the current document lives in, which is what makes a
+  ## repository's README reach the files it points at.
+  ##
+  ## A plain click and a middle-click (or Ctrl+click) come through here alike,
+  ## so the two can never disagree about what a link is: a web address, a
+  ## picture, or a folder goes to the desktop either way, a program is refused
+  ## either way. The only difference is the very last step, for a document
+  ## this window would have opened itself: `inNewWindow` gives it a window of
+  ## its own rather than replacing what is here, so the unsaved-changes guard
+  ## (and `dirty`, `curText`) only matter when it is not set.
   if href.len == 0:
-    return $ %*{"kind": "none"}
+    return %*{"kind": "none"}
 
   let scheme = schemeOf(href)
   if scheme notin ["", "file"]:
@@ -1712,17 +1762,27 @@ proc jsOpenLink(id: string; req: JsonNode): string =
     # some unknown handler cannot be talked into running.
     if scheme in ["http", "https", "mailto", "ftp", "ftps"]:
       discard openWithDesktop(href)
-      return $ %*{"kind": "external"}
+      return %*{"kind": "external"}
     logLine("ignoring a link with an unsupported scheme: " & scheme & ":")
-    return $ %*{"kind": "none"}
+    return %*{"kind": "none"}
 
+  # A NUL (or any control character) hidden in the name, as in
+  # `tool.jar%00.pdf`: every check below would see a PDF, and the system would
+  # open `tool.jar`. resolvePath refuses such a name too; this says why.
+  if hasControlChars(decodedLocalPath(linkPathOf(href))):
+    logLine("refused a link with a control character in its file name: " & href)
+    errorDialog("Cannot follow that link",
+      "This link's file name has a hidden control character in it, which is " &
+      "a way of disguising one kind of file as another, so ZMarkdown will not " &
+      "follow it:\n" & href)
+    return %*{"kind": "none"}
   let target = resolvePath(linkPathOf(href), docBaseDir())
   if target.len == 0:
-    return $ %*{"kind": "none"}
+    return %*{"kind": "none"}
 
   if dirExists(target):
     discard openWithDesktop(target)
-    return $ %*{"kind": "external"}
+    return %*{"kind": "external"}
   if not fileExists(target):
     logLine("link target does not exist: " & target)
     # A very common mistake is `[Site](example.com)`, which markdown reads as a
@@ -1735,7 +1795,7 @@ proc jsOpenLink(id: string; req: JsonNode): string =
       (if looksLikeHost:
          "\n\nIf a web address was meant, the link needs its https:// prefix."
        else: ""))
-    return $ %*{"kind": "none"}
+    return %*{"kind": "none"}
 
   let ext = target.splitFile().ext.strip(chars = {'.'}).toLowerAscii()
 
@@ -1748,7 +1808,7 @@ proc jsOpenLink(id: string; req: JsonNode): string =
       "This link points at a program or installer, and ZMarkdown will not " &
       "start one:\n" & target &
       "\n\nOpen it from your file manager if that is really what you want.")
-    return $ %*{"kind": "none"}
+    return %*{"kind": "none"}
 
   # A picture, an archive, a PDF: the desktop knows what to do with it, and the
   # editor does not.
@@ -1762,19 +1822,40 @@ proc jsOpenLink(id: string; req: JsonNode): string =
       errorDialog("Cannot follow that link",
         "This link points at a file that is not text, and nothing here says " &
         "what would display it:\n" & target)
-      return $ %*{"kind": "none"}
+      return %*{"kind": "none"}
   if forDesktop:
     discard openWithDesktop(target)
-    return $ %*{"kind": "external"}
+    return %*{"kind": "external"}
+
+  # A document this window can show. Asked for elsewhere, it gets a window of
+  # its own and this one stays exactly as it was.
+  if inNewWindow:
+    return openLinkedInNewWindow(target)
 
   if not guardUnsaved(dirty, curText):
-    return $ %*{"kind": "none"}
+    return %*{"kind": "none"}
   let r = openFileInto(target)
   if not r.opened:
-    return $ %*{"kind": "none"}
-  var res = openedJson(r)
-  res["kind"] = %"opened"
-  $ res
+    return %*{"kind": "none"}
+  result = openedJson(r)
+  result["kind"] = %"opened"
+
+proc jsOpenLink(id: string; req: JsonNode): string =
+  ## openLink(dirty, currentText, href) -> {kind, opened, text, title, view,
+  ## canBack, canForward, entry}. A link clicked in the rendered preview: see
+  ## followLinkTarget for where it goes.
+  let dirty = req.len > 0 and req[0].kind == JBool and req[0].getBool()
+  let curText = if req.len > 1: req[1].getStr() else: ""
+  let href = if req.len > 2 and req[2].kind == JString: req[2].getStr().strip() else: ""
+  $ followLinkTarget(href, inNewWindow = false, dirty, curText)
+
+proc jsOpenLinkInNewWindow(id: string; req: JsonNode): string =
+  ## openLinkInNewWindow(href) -> {kind}. A link middle-clicked (or
+  ## Ctrl+clicked) in the preview: a document opens in a new window, "window",
+  ## and everything else goes exactly where a plain click would send it. Takes
+  ## no unsaved-changes arguments, because nothing in this window is replaced.
+  let href = if req.len > 0 and req[0].kind == JString: req[0].getStr().strip() else: ""
+  $ followLinkTarget(href, inNewWindow = true)
 
 # ---- Walking the navigation chain ------------------------------------------
 
@@ -1802,13 +1883,15 @@ proc navStep(dirty: bool; curText: string; forward: bool): string =
   $ res
 
 proc jsNavBack(id: string; req: JsonNode): string =
-  ## navBack(dirty, currentText) -> {opened, text, title, canBack, canForward}
+  ## navBack(dirty, currentText) -> {opened, text, title, view, canBack,
+  ## canForward, entry}
   let dirty = req.len > 0 and req[0].kind == JBool and req[0].getBool()
   let curText = if req.len > 1: req[1].getStr() else: ""
   navStep(dirty, curText, forward = false)
 
 proc jsNavForward(id: string; req: JsonNode): string =
-  ## navForward(dirty, currentText) -> {opened, text, title, canBack, canForward}
+  ## navForward(dirty, currentText) -> {opened, text, title, view, canBack,
+  ## canForward, entry}
   let dirty = req.len > 0 and req[0].kind == JBool and req[0].getBool()
   let curText = if req.len > 1: req[1].getStr() else: ""
   navStep(dirty, curText, forward = true)
@@ -1833,10 +1916,24 @@ proc jsLoadDropped(id: string; req: JsonNode): string =
   $ %*{"ok": true, "title": (if name.len > 0: name else: "Untitled"),
        "view": $app.currentView}
 
+proc reloadAnswer(ok, moved: bool; text = ""): string =
+  ## What a refresh answers once the chain may have moved. The arrows ride along
+  ## either way, since a Save As in the refresh's prompt can have just extended
+  ## the chain even if the refresh then failed. `moved` says it did - the
+  ## document on show is now that new visit - and only then is `entry` sent:
+  ## a refresh that stayed put must not hand the page the chain's current id,
+  ## which for a new document saved for the first time is the visit to some
+  ## other file entirely (a new document is never in the chain).
+  var res = %*{"ok": ok, "moved": moved, "title": docLabel(),
+               "canBack": app.nav.canBack, "canForward": app.nav.canForward}
+  if ok: res["text"] = %text
+  if moved: res["entry"] = %app.nav.currentId
+  $ res
+
 proc jsReloadFile(id: string; req: JsonNode): string =
-  ## reloadFile(dirty, text) -> {ok, text, title}. F5: read the open file from
-  ## disk again, so a document edited elsewhere can be picked up without
-  ## reopening it.
+  ## reloadFile(dirty, text) -> {ok, text, title, moved, canBack, canForward,
+  ## entry (only when moved)}. F5: read the open file from disk again, so a
+  ## document edited elsewhere can be picked up without reopening it.
   ##
   ## Unsaved changes are never thrown away silently. When there are any, the
   ## prompt offers all three honest answers: keep them (they are written out
@@ -1874,19 +1971,20 @@ proc jsReloadFile(id: string; req: JsonNode): string =
   # Save As during the prompt above can have moved the document elsewhere; the
   # refresh follows it to wherever it now lives, and so does the back/forward
   # chain, which would otherwise still point at the name it used to have.
-  if app.currentPath != startedAt:
+  let moved = app.currentPath != startedAt
+  if moved:
     navRecord(app.currentPath)
   if not fileExists(app.currentPath):
     logLine("refresh: " & app.currentPath & " is not on disk")
-    return $ %*{"ok": false}
+    return reloadAnswer(false, moved)
   let r = readTextFile(app.currentPath)
   if not r.ok:
     logLine("refresh failed (" & app.currentPath & "): " & r.error)
     errorDialog("Refresh failed", r.error)
-    return $ %*{"ok": false}
+    return reloadAnswer(false, moved)
   app.diskStamp = fileStamp(app.currentPath)
   logLine("refreshed " & app.currentPath)
-  $ %*{"ok": true, "text": r.value, "title": docLabel()}
+  reloadAnswer(true, moved, r.value)
 
 proc jsMenuSave(id: string; req: JsonNode): string =
   let text = if req.len > 0: req[0].getStr() else: ""
@@ -2037,6 +2135,7 @@ proc bindAll(w: Webview) =
   discard w.bind("openPath", jsOpenPath)
   discard w.bind("loadDropped", jsLoadDropped)
   discard w.bind("openLink", jsOpenLink)
+  discard w.bind("openLinkInNewWindow", jsOpenLinkInNewWindow)
   discard w.bind("navState", jsNavState)
   discard w.bind("navBack", jsNavBack)
   discard w.bind("navForward", jsNavForward)
@@ -2258,6 +2357,35 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
     writeFile(linkB, "# Doc B\n\nBack to [A](zmarkdown-selftest-a.md).\n")
   except CatchableError: discard
 
+  # Two long documents for Back and Forward putting you back where you were,
+  # and for the middle button opening a link in a new window. A has a run of
+  # pictures above the place the test leaves it at, so going back to it has to
+  # land in the right spot even though the pictures load after the text does.
+  let placeA = getTempDir() / "zmarkdown-selftest-place-a.md"
+  let placeB = getTempDir() / "zmarkdown-selftest-place-b.md"
+  # Where a new document is saved to, for refreshing one that is in no visit.
+  let placeNew = getTempDir() / "zmarkdown-selftest-place-new.md"
+  try: removeFile(placeNew)
+  except CatchableError: discard
+  block:
+    var a = "# Place A\n\n[to B](zmarkdown-selftest-place-b.md) and " &
+            "[back to the top](#place-a)\n\n"
+    for i in 1 .. 24:
+      a.add("![picture " & $i & "](" & imgName & ")\n\n")
+    for i in 1 .. 160:
+      a.add("Paragraph " & $i & " of A, long enough to be a line of its own.\n\n")
+    var b = "# Place B\n\n[to A](zmarkdown-selftest-place-a.md)\n\n"
+    for i in 1 .. 200:
+      b.add("Paragraph " & $i & " of B.\n\n")
+    try:
+      writeFile(placeA, a)
+      writeFile(placeB, b)
+    except CatchableError: discard
+
+  # A new window is asked for, but never actually started: see recordSpawns.
+  recordSpawns = true
+  spawnLog.setLen(0)
+
   # Answers for the prompts the driver is about to provoke, in the order it
   # provokes them: call off the first refresh over unsaved changes, discard on
   # the second, cancel the first save onto a file that changed underneath, and
@@ -2300,6 +2428,22 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
         zmClipboardFree(got)
     $ %*{"text": text}
   discard w.bind("selfTestClipboard", jsSelfTestClipboard)
+
+  proc jsSelfTestSaveTo(id: string; req: JsonNode): string =
+    ## selfTestSaveTo(path, text) -> {saved}. Self-test only: what Save does
+    ## for a document with no file yet once its dialog has been answered with
+    ## `path` - which a headless run has nobody to answer.
+    let path = if req.len > 0: req[0].getStr() else: ""
+    let text = if req.len > 1: req[1].getStr() else: ""
+    $ %*{"saved": path.len > 0 and doSaveTo(path, text)}
+  discard w.bind("selfTestSaveTo", jsSelfTestSaveTo)
+
+  proc jsSelfTestSpawns(id: string; req: JsonNode): string =
+    ## selfTestSpawns() -> {count, last}. Self-test only: how many windows a
+    ## real run would have started by now, and the command line of the latest.
+    $ %*{"count": spawnLog.len,
+         "last": (if spawnLog.len > 0: %spawnLog[^1] else: newJArray())}
+  discard w.bind("selfTestSpawns", jsSelfTestSpawns)
 
   # A binding JS calls once the UI is ready, handing the test results back to Nim.
   proc jsReport(id: string; req: JsonNode): string =
@@ -2482,6 +2626,158 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
         # A heading anchor, which only resolves because headings carry ids.
         if not nav{"anchorOk"}.getBool():
           failures.add("a link to a heading in the same document found nothing")
+      # Back and Forward put each document back where it was left, and a fresh
+      # open starts at the top.
+      let pl = r{"place"}
+      if pl == nil or pl.kind != JObject or pl{"error"}.getStr().len > 0:
+        failures.add("place self-test did not report" &
+          (if pl != nil and pl{"error"}.getStr().len > 0:
+             ": " & pl{"error"}.getStr() else: ""))
+      else:
+        proc near(key: string; expect: float; what: string) =
+          let got = pl{key}.getFloat()
+          if abs(got - expect) > 3.0:
+            failures.add(what & ": expected " & formatFloat(expect, ffDecimal, 1) &
+              ", got " & formatFloat(got, ffDecimal, 1))
+        logLine("self-test: place: back first landed at " &
+          $pl{"backFirst"}.getFloat() & " of " & $pl{"aSet"}.getFloat() &
+          (if pl{"backSettling"}.getBool(): ", still settling" else: ", settled"))
+        # The pictures were held back, so the first landing must have been cut
+        # short; otherwise this run never tested pictures arriving late.
+        if pl{"backFirst"}.getFloat() > pl{"aSet"}.getFloat() - 100 or
+           not pl{"backSettling"}.getBool():
+          failures.add("going back with the pictures held back did not leave the " &
+            "place cut short and still settling, so the late pictures were not tested")
+        if pl{"view"}.getStr() != "preview":
+          failures.add("the place test document did not open in Preview (got '" &
+            pl{"view"}.getStr() & "')")
+        if pl{"aEntry"}.getInt() <= 0:
+          failures.add("an opened document was not given a history entry id")
+        if pl{"aTarget"}.getFloat() < 1500:
+          failures.add("the place test document is too short to scroll (" &
+            $pl{"aTarget"}.getFloat() & ")")
+        near("aSet", pl{"aTarget"}.getFloat(), "scrolling the place test document")
+        if not pl{"bText"}.getStr().contains("Place B"):
+          failures.add("the link in the place test document did not open B")
+        if pl{"bEntry"}.getInt() <= 0 or pl{"bEntry"}.getInt() == pl{"aEntry"}.getInt():
+          failures.add("following a link did not make a visit of its own (entry " &
+            $pl{"bEntry"}.getInt() & " after " & $pl{"aEntry"}.getInt() & ")")
+        near("bTop", 0, "a document opened from a link did not start at the top")
+        near("bSet", 700, "scrolling the second place test document")
+        if pl{"backEntry"}.getInt() != pl{"aEntry"}.getInt():
+          failures.add("Back did not return to the visit it came from")
+        near("backScroll", pl{"aSet"}.getFloat(),
+          "Back did not return to where the preview was left")
+        if pl{"backSel"}.getStr() != "300:305":
+          failures.add("Back did not put the caret back where it was (at " &
+            pl{"backSel"}.getStr() & ")")
+        if pl{"fwdEntry"}.getInt() != pl{"bEntry"}.getInt():
+          failures.add("Forward did not return to the visit it came from")
+        near("fwdScroll", pl{"bSet"}.getFloat(),
+          "Forward did not return to where the preview was left")
+        if pl{"freshEntry"}.getInt() <= pl{"bEntry"}.getInt():
+          failures.add("following the same link again reused an old visit (entry " &
+            $pl{"freshEntry"}.getInt() & ")")
+        near("freshScroll", 0,
+          "following a link to a document visited before did not start at the top")
+        near("ownScroll", pl{"ownSet"}.getFloat(),
+          "the restore dragged the preview away after the reader had scrolled")
+      # Overlapping document changes, leaving a place early, and a refreshed new
+      # document.
+      let rc = r{"race"}
+      if rc == nil or rc.kind != JObject or rc{"error"}.getStr().len > 0:
+        failures.add("overlapping-navigation self-test did not report" &
+          (if rc != nil and rc{"error"}.getStr().len > 0:
+             ": " & rc{"error"}.getStr() else: ""))
+      else:
+        proc nearR(key: string; expect: float; what: string) =
+          let got = rc{key}.getFloat()
+          if abs(got - expect) > 3.0:
+            failures.add(what & ": expected " & formatFloat(expect, ffDecimal, 1) &
+              ", got " & formatFloat(got, ffDecimal, 1))
+        if rc{"twoBackEntry"}.getInt() != rc{"a1Entry"}.getInt() or
+           rc{"twoBackText"}.getStr() != "# Place A":
+          failures.add("two quick Backs did not land two visits back (entry " &
+            $rc{"twoBackEntry"}.getInt() & ", expected " & $rc{"a1Entry"}.getInt() & ")")
+        nearR("twoBackScroll", rc{"a1Set"}.getFloat(),
+          "two quick Backs did not land where that visit was left")
+        if rc{"bEntryAgain"}.getInt() != rc{"bEntry"}.getInt():
+          failures.add("Forward after two quick Backs did not return to the visit between")
+        nearR("bScrollAgain", rc{"bSet"}.getFloat(),
+          "two quick Backs overwrote the place of the visit they passed through")
+        nearR("a2Scroll", rc{"a2Set"}.getFloat(),
+          "two quick Backs lost the place of the visit they started from")
+        if rc{"heldEntry"}.getInt() != rc{"a1Entry"}.getInt() or
+           rc{"leftEarlyEntry"}.getInt() != rc{"a1Entry"}.getInt():
+          failures.add("the leave-early steps did not go back to the first visit")
+        if rc{"heldFirst"}.getFloat() > rc{"a1Set"}.getFloat() - 100:
+          failures.add("going back with the pictures held did not cut the place short, " &
+            "so leaving early was not tested")
+        nearR("leftEarlyScroll", rc{"a1Set"}.getFloat(),
+          "leaving before the pictures arrived kept the cut-short place")
+        if rc{"newEntry"}.kind != JNull:
+          failures.add("File > New left the new document counted as a visit (" &
+            $rc{"newEntry"} & ")")
+        if not rc{"newSaved"}.getBool():
+          failures.add("the new document could not be saved for the refresh test")
+        if rc{"reloadedText"}.getStr() != "[to B]":
+          failures.add("refreshing the saved new document did not read it back")
+        if rc{"reloadedEntry"}.kind != JNull:
+          failures.add("refreshing a saved new document made it the visit before it (" &
+            $rc{"reloadedEntry"} & ")")
+        if rc{"afterNewEntry"}.getInt() != rc{"beforeNewEntry"}.getInt():
+          failures.add("Back from past a new document did not return to the visit before it")
+        nearR("afterNewScroll", rc{"beforeNewSet"}.getFloat(),
+          "a refreshed new document's place was kept against the visit before it")
+      # The middle button (and Ctrl+click) on a link: a new window for the
+      # linked document, and nothing at all changed in this one.
+      let mid = r{"middle"}
+      if mid == nil or mid.kind != JObject or mid{"error"}.getStr().len > 0:
+        failures.add("middle-click self-test did not report" &
+          (if mid != nil and mid{"error"}.getStr().len > 0:
+             ": " & mid{"error"}.getStr() else: ""))
+      else:
+        let expectArgs = windowArgs(launchFlags, placeB)
+        let before = mid{"before"}.getStr()
+        if mid{"pressScrolls"}.getBool():
+          failures.add("a middle press on a link started the autoscroll")
+        if mid{"spawnsAfterMiddle"}.getInt() != 1:
+          failures.add("a middle click on a link asked for " &
+            $mid{"spawnsAfterMiddle"}.getInt() & " new windows instead of 1")
+        var spawnedWith: seq[string]
+        for x in mid{"spawnedWith"}: spawnedWith.add(x.getStr())
+        if spawnedWith != expectArgs:
+          failures.add("the new window for a middle-clicked link was asked for with " &
+            $spawnedWith & " instead of " & $expectArgs)
+        if mid{"afterMiddle"}.getStr() != before:
+          failures.add("a middle click on a link changed this window (" & before &
+            " became " & mid{"afterMiddle"}.getStr() & ")")
+        if mid{"spawnsAfterCtrl"}.getInt() != 2:
+          failures.add("Ctrl+click on a link did not ask for a new window")
+        if mid{"afterCtrl"}.getStr() != before:
+          failures.add("Ctrl+click on a link changed this window (" & before &
+            " became " & mid{"afterCtrl"}.getStr() & ")")
+        if mid{"spawnsAfterWander"}.getInt() != 2:
+          failures.add("a middle press on a link released elsewhere still opened it")
+        if mid{"wanderScrolls"}.getBool():
+          failures.add("a middle press on a link released elsewhere started the autoscroll")
+        if not mid{"textScrolls"}.getBool():
+          failures.add("a middle press on plain preview text did not start the autoscroll")
+        if not mid{"stoppedByMiddle"}.getBool():
+          failures.add("a middle press on a link did not stop the autoscroll")
+        if mid{"spawnsAfterStop"}.getInt() != 2:
+          failures.add("the middle press that stopped the autoscroll also opened the link")
+        if not mid{"stoppedByLeft"}.getBool():
+          failures.add("a left press on a link did not stop the autoscroll")
+        if mid{"afterLeftStop"}.getStr() != before:
+          failures.add("the left click that stopped the autoscroll also followed the link (" &
+            before & " became " & mid{"afterLeftStop"}.getStr() & ")")
+        if mid{"anchorTo"}.getFloat() >= mid{"anchorFrom"}.getFloat():
+          failures.add("a middle click on a link to a heading did not jump to it")
+        if mid{"spawnsAfterAnchor"}.getInt() != 2:
+          failures.add("a middle click on a link to a heading asked for a new window")
+        if spawnLog.len != 2 or spawnLog.anyIt(it != expectArgs):
+          failures.add("the windows asked for over the whole run were " & $spawnLog)
       # The empty-document watermark, and the recent files list.
       let hint = r{"hint"}
       if hint == nil or hint.kind != JObject:
@@ -2918,6 +3214,219 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
                          window.__zm.gotoAnchor("a-heading-here") === true &&
                          window.__zm.gotoAnchor("no-such-heading") === false;
         } catch (e) { nav.error = String(e); }
+        // Back and Forward put you back where you were in each document, and a
+        // fresh open starts at the top. Document A has its pictures above the
+        // place it is left at, so the restore has to outlast their loading.
+        var place = {};
+        try {
+          var pa = await window.openPath(false, "", window.__zmPlaceA);
+          if (pa && pa.opened) await window.__zm.loadOpened(pa);
+          await window.__zm.previewSettled();
+          var pA = window.__zm.place();
+          place.view = window.__zm.getView();
+          place.aEntry = pA.entry;
+          place.aTarget = Math.max(0, pA.previewMax - 120);
+          place.aSet = window.__zm.scrollPreview(place.aTarget);
+          document.getElementById("editor").setSelectionRange(300, 305);
+          var toB = await window.__zm.clickLink(0);          // [to B]
+          place.bText = toB.text;
+          var pB = window.__zm.place();
+          place.bEntry = pB.entry;
+          place.bTop = pB.previewScroll;
+          place.bSet = window.__zm.scrollPreview(700);
+          // The pictures are held back for this step, so A comes back without
+          // them: its place is cut short at first, and has to be reached once
+          // they arrive.
+          window.__zm.holdImages();
+          await window.__zm.navGo(false);
+          var back = window.__zm.place();
+          place.backEntry = back.entry;
+          place.backFirst = back.previewScroll;   // before the pictures have loaded
+          place.backSettling = back.settling;
+          place.backSel = back.selStart + ":" + back.selEnd;
+          await new Promise(function (r) { setTimeout(r, 150); });
+          window.__zm.releaseImages();
+          place.backScroll = await window.__zm.previewSettled();
+          await window.__zm.navGo(true);
+          place.fwdEntry = window.__zm.place().entry;
+          place.fwdScroll = await window.__zm.previewSettled();
+          // Back to A and the same link again: a new visit, so the top of B.
+          await window.__zm.navGo(false);
+          await window.__zm.previewSettled();
+          await window.__zm.clickLink(0);
+          var pFresh = window.__zm.place();
+          place.freshEntry = pFresh.entry;
+          place.freshScroll = pFresh.previewScroll;
+          // Back to A once more, and this time the reader scrolls straight away:
+          // pictures arriving after that must not drag the page back.
+          window.__zm.holdImages();
+          await window.__zm.navGo(false);
+          window.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+          place.ownSet = window.__zm.scrollPreview(150);
+          window.__zm.releaseImages();
+          place.ownScroll = await window.__zm.previewSettled();
+        } catch (e) { place.error = String(e); }
+        // Document changes that overlap, and leaving a place before it has
+        // been reached. Driven through real key presses, so the queue they go
+        // through is what gets tested.
+        var race = {};
+        try {
+          function altArrow(right) {
+            document.dispatchEvent(new KeyboardEvent("keydown",
+              { key: right ? "ArrowRight" : "ArrowLeft", altKey: true, bubbles: true, cancelable: true }));
+          }
+          function ctrlKey(k) {
+            document.dispatchEvent(new KeyboardEvent("keydown",
+              { key: k, ctrlKey: true, bubbles: true, cancelable: true }));
+          }
+          // A, then B, then A again (a visit of its own), each left somewhere
+          // different.
+          var ra = await window.openPath(false, "", window.__zmPlaceA);
+          if (ra && ra.opened) await window.__zm.loadOpened(ra);
+          await window.__zm.previewSettled();
+          race.a1Set = window.__zm.scrollPreview(window.__zm.place().previewMax - 120);
+          race.a1Entry = window.__zm.place().entry;
+          await window.__zm.clickLink(0);
+          race.bSet = window.__zm.scrollPreview(1200);
+          race.bEntry = window.__zm.place().entry;
+          await window.__zm.clickLink(0);
+          await window.__zm.previewSettled();
+          race.a2Set = window.__zm.scrollPreview(500);
+          // Two Backs, the second asked for before the first has finished.
+          altArrow(false);
+          altArrow(false);
+          await window.__zm.docIdle();
+          race.twoBackEntry = window.__zm.place().entry;
+          race.twoBackText = window.__zm.getEditorValue().slice(0, 9);
+          race.twoBackScroll = await window.__zm.previewSettled();
+          // ...and neither step put the wrong place on the visit in between.
+          await window.__zm.navGo(true);
+          race.bEntryAgain = window.__zm.place().entry;
+          race.bScrollAgain = await window.__zm.previewSettled();
+          await window.__zm.navGo(true);
+          race.a2Scroll = await window.__zm.previewSettled();
+          // Back to the first A with its pictures held back, so its place is
+          // cut short - and straight on Forward before they arrive. What is
+          // kept for that visit must be where it was going, not where it got.
+          await window.__zm.navGo(false);
+          window.__zm.holdImages();
+          altArrow(false);
+          await window.__zm.docIdle();
+          race.heldFirst = window.__zm.place().previewScroll;
+          race.heldEntry = window.__zm.place().entry;
+          altArrow(true);
+          await window.__zm.docIdle();
+          window.__zm.releaseImages();
+          await window.__zm.navGo(false);
+          race.leftEarlyEntry = window.__zm.place().entry;
+          race.leftEarlyScroll = await window.__zm.previewSettled();
+          // A new document, saved and then refreshed, is still no visit: its
+          // place must not be kept against the file that was open before it.
+          var rn = await window.openPath(false, "", window.__zmPlaceA);
+          if (rn && rn.opened) await window.__zm.loadOpened(rn);
+          await window.__zm.previewSettled();
+          race.beforeNewEntry = window.__zm.place().entry;
+          race.beforeNewSet = window.__zm.scrollPreview(2000);
+          ctrlKey("n");
+          await window.__zm.docIdle();
+          race.newEntry = window.__zm.place().entry;
+          var newBody = "[to B](zmarkdown-selftest-place-b.md)\n\n";
+          for (var ni = 1; ni <= 120; ni++) newBody += "New paragraph " + ni + ".\n\n";
+          await window.__zm.setEditor(newBody);
+          race.newSaved = (await window.selfTestSaveTo(window.__zmPlaceNew, newBody)).saved;
+          window.__zm.markClean();
+          document.dispatchEvent(new KeyboardEvent("keydown",
+            { key: "F5", bubbles: true, cancelable: true }));
+          await window.__zm.docIdle();
+          race.reloadedEntry = window.__zm.place().entry;
+          race.reloadedText = window.__zm.getEditorValue().slice(0, 6);
+          window.__zm.setView("preview");
+          race.newSet = window.__zm.scrollPreview(600);
+          await window.__zm.clickLink(0);                 // a new visit to B
+          await window.__zm.navGo(false);                 // back past the new document
+          race.afterNewEntry = window.__zm.place().entry;
+          race.afterNewScroll = await window.__zm.previewSettled();
+        } catch (e) { race.error = String(e); }
+        // The middle button on a link asks for a new window on the linked
+        // document (which the self-test only writes down) and leaves this one
+        // exactly as it was. Driven as the mouse events a press and a release
+        // make, plus the auxclick and click an engine may or may not add.
+        var middle = {};
+        try {
+          var pm = await window.openPath(false, "", window.__zmPlaceA);
+          if (pm && pm.opened) await window.__zm.loadOpened(pm);
+          await window.__zm.previewSettled();
+          window.__zm.scrollPreview(400);
+          var rdM = document.getElementById("reading");
+          var linkM = rdM.querySelectorAll("a[href]")[0];     // [to B]
+          var anchorM = rdM.querySelectorAll("a[href]")[1];   // [back to the top](#place-a)
+          var parasM = rdM.querySelectorAll("p");
+          var textM = parasM[parasM.length - 1];              // plain text, no link
+          function mouse(el, type, button, extra) {
+            var box = el.getBoundingClientRect();
+            var init = { bubbles: true, cancelable: true, view: window, button: button,
+                         buttons: type === "mousedown" ? (button === 1 ? 4 : 1) : 0,
+                         clientX: box.left + 2, clientY: box.top + 2 };
+            for (var k in (extra || {})) init[k] = extra[k];
+            return el.dispatchEvent(new MouseEvent(type, init));
+          }
+          function snapshot() {
+            var p = window.__zm.place(), n = window.__zm.navState();
+            return [window.__zm.getEditorValue().slice(0, 9), window.__zm.getTitle(),
+                    p.entry, p.previewScroll, n.canBack, n.canForward].join("|");
+          }
+          function pause(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+          async function spawns() { return (await window.selfTestSpawns()).count; }
+          middle.before = snapshot();
+          mouse(linkM, "mousedown", 1);
+          middle.pressScrolls = window.__zm.place().autoscrolling;
+          mouse(linkM, "mouseup", 1);
+          mouse(linkM, "auxclick", 1);
+          mouse(linkM, "click", 1);   // as an engine that calls a middle click a click
+          await pause(500);
+          var sp = await window.selfTestSpawns();
+          middle.spawnsAfterMiddle = sp.count;
+          middle.spawnedWith = sp.last;
+          middle.afterMiddle = snapshot();
+          // Ctrl+click does the same.
+          mouse(linkM, "click", 0, { ctrlKey: true });
+          await pause(500);
+          middle.spawnsAfterCtrl = await spawns();
+          middle.afterCtrl = snapshot();
+          // Pressed on the link and let go somewhere else: nothing at all.
+          mouse(linkM, "mousedown", 1);
+          mouse(textM, "mouseup", 1);
+          await pause(300);
+          middle.spawnsAfterWander = await spawns();
+          middle.wanderScrolls = window.__zm.place().autoscrolling;
+          // On plain text the middle button still starts the autoscroll...
+          mouse(textM, "mousedown", 1);
+          middle.textScrolls = window.__zm.place().autoscrolling;
+          mouse(textM, "mouseup", 1);
+          // ...and while it is on, a press on a link only stops it, whichever
+          // button it is.
+          mouse(linkM, "mousedown", 1);
+          middle.stoppedByMiddle = !window.__zm.place().autoscrolling;
+          mouse(linkM, "mouseup", 1);
+          mouse(linkM, "auxclick", 1);
+          await pause(300);
+          middle.spawnsAfterStop = await spawns();
+          mouse(textM, "mousedown", 1);
+          mouse(textM, "mouseup", 1);
+          mouse(linkM, "mousedown", 0);
+          middle.stoppedByLeft = !window.__zm.place().autoscrolling;
+          mouse(linkM, "mouseup", 0);
+          mouse(linkM, "click", 0);
+          await pause(500);
+          middle.afterLeftStop = snapshot();
+          // A link to a heading in this same document jumps there either way.
+          middle.anchorFrom = window.__zm.scrollPreview(400);
+          mouse(anchorM, "mousedown", 1);
+          mouse(anchorM, "mouseup", 1);
+          await pause(200);
+          middle.anchorTo = window.__zm.place().previewScroll;
+          middle.spawnsAfterAnchor = await spawns();
+        } catch (e) { middle.error = String(e); }
         // The watermark over an empty document in Preview.
         var hint = {};
         try {
@@ -3152,10 +3661,10 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           ind.savedPref = kept.pref;
           ind.savedWidth = kept.width;
         } catch (e) { ind.error = String(e); }
-        await window.selfTestReport({ html: html, view: view, editBold: ed.text, undoText: undoText, dropText: dropText, dropUri: dropUri, dropFile: dropFile, staleOk: staleOk, find: fr, img: img, startup: startup, paths: paths, disk: disk, nav: nav, hint: hint, recent: recent, views: views, tab: tab, indent: ind });
+        await window.selfTestReport({ html: html, view: view, editBold: ed.text, undoText: undoText, dropText: dropText, dropUri: dropUri, dropFile: dropFile, staleOk: staleOk, find: fr, img: img, startup: startup, paths: paths, disk: disk, nav: nav, place: place, race: race, middle: middle, hint: hint, recent: recent, views: views, tab: tab, indent: ind });
       } catch (err) {
         try { window.logMsg('driver error: ' + err); } catch (x) {}
-        await window.selfTestReport({ html: '', view: '', editBold: '', undoText: '', dropText: '', dropUri: '', dropFile: '', staleOk: false, find: { error: 'driver aborted' }, img: { error: 'driver aborted' }, startup: { error: 'driver aborted' }, paths: { error: 'driver aborted' }, disk: { error: 'driver aborted' }, nav: { error: 'driver aborted' }, hint: { error: 'driver aborted' }, recent: { error: 'driver aborted' }, views: { error: 'driver aborted' }, tab: { error: 'driver aborted' }, indent: { error: 'driver aborted' } });
+        await window.selfTestReport({ html: '', view: '', editBold: '', undoText: '', dropText: '', dropUri: '', dropFile: '', staleOk: false, find: { error: 'driver aborted' }, img: { error: 'driver aborted' }, startup: { error: 'driver aborted' }, paths: { error: 'driver aborted' }, disk: { error: 'driver aborted' }, nav: { error: 'driver aborted' }, place: { error: 'driver aborted' }, race: { error: 'driver aborted' }, middle: { error: 'driver aborted' }, hint: { error: 'driver aborted' }, recent: { error: 'driver aborted' }, views: { error: 'driver aborted' }, tab: { error: 'driver aborted' }, indent: { error: 'driver aborted' } });
       }
     });
   })();
@@ -3164,6 +3673,8 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
                  "window.__zmImgRel = " & $(%imgName) & ";" &
                  "window.__zmLinkA = " & $(%linkA) & ";" &
                  "window.__zmLinkB = " & $(%linkB) & ";" &
+                 "window.__zmPlaceA = " & $(%placeA) & ";" &
+                 "window.__zmPlaceNew = " & $(%placeNew) & ";" &
                  "window.__zmViewPath = " & $(%viewPath) & ";" &
                  "window.__zmEmptyPath = " & $(%emptyPath) & ";"
   discard w.init(dropInit.cstring)
@@ -3183,7 +3694,8 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
   if not wdDone.load():
     failures.add("timed out waiting for UI report")
 
-  for leftover in [imgPath, newPath, dropPath, linkA, linkB, app.statePath]:
+  for leftover in [imgPath, newPath, dropPath, linkA, linkB, placeA, placeB,
+                   placeNew, app.statePath]:
     try: removeFile(leftover)
     except CatchableError: discard
 

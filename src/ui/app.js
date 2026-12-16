@@ -14,8 +14,10 @@
  *   persistState(view, ratio)   (fire and forget)
  *   menuOpen(dirty, text)  -> {action, ...} for open flow
  *   menuSave(text) / menuSaveAs(text) -> {saved, title}
- *   openLink(dirty, text, href) -> {kind, text, title, canBack, canForward}
+ *   openLink(dirty, text, href) -> {kind, text, title, view, canBack, canForward, entry}
+ *   openLinkInNewWindow(href) -> {kind}  ("window" when a new window took it)
  *   navState() / navBack(dirty, text) / navForward(dirty, text)
+ *                          -> ... {canBack, canForward, entry} (entry: the visit on show)
  *   recentState() / recentRemove(path) / recentClear() / recentSetEnabled(on)
  *   newWindow()            -> {ok}   (a second instance of the app)
  *   setWindowTitle(name)   (the native window/taskbar title)
@@ -165,6 +167,10 @@
   const imageCache = new Map(); // token -> {promise, bytes}
   const IMAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
   let imageCacheBytes = 0;
+  // Self-test only, and always null in use: while set, every picture fetch
+  // waits on it, so the test can look at a preview whose pictures have not
+  // arrived yet - the case a restored scroll position has to survive.
+  let imageHold = null;
 
   // Drop the least recently wanted pictures until the cache fits its budget.
   // Bounding by bytes rather than by count is what keeps a document of many
@@ -193,6 +199,7 @@
     entry.promise = (async () => {
       let res;
       try {
+        if (imageHold) await imageHold.promise;
         const r = await window.imageData(token);
         res = { uri: (r && r.uri) || "", error: (r && r.error) || "" };
       } catch (e) {
@@ -320,27 +327,81 @@
     return true;
   }
 
-  async function followLink(href) {
-    try {
-      const res = await window.openLink(dirty, editor.value, href);
-      if (res && res.kind === "opened") {
-        await loadIntoEditor(res.text, res.title, { view: res.view });
-      }
-      if (res) applyNavState(res);
-    } catch (e) { log("openLink failed: " + e); }
+  // One document change at a time. Everything that hands the document to Nim
+  // and puts what comes back in the window - a link, Back and Forward, Open, a
+  // recent file, a drop, New, a refresh, a save - asks first and loads after,
+  // with awaits in between, and Nim moves its chain the moment it is asked. Two
+  // of them overlapping (Alt+Left held down, Back clicked twice) would each
+  // start from a window the other was still changing: a place kept against the
+  // wrong visit, one document's place put back on another, a save writing one
+  // document's text under the next one's name. So they queue, each starting
+  // only once the one before has finished - and reading the editor, the dirty
+  // flag and the arrows only then, so it acts on what is really on show.
+  let docQueue = Promise.resolve();
+  function inDocQueue(task) {
+    docQueue = docQueue.catch(() => {}).then(task);
+    return docQueue;
   }
 
-  reading.addEventListener("click", (ev) => {
-    const a = ev.target.closest("a[href]");
-    if (!a) return;
-    ev.preventDefault();
+  function followLink(href) {
+    return inDocQueue(async () => {
+      try {
+        const res = await window.openLink(dirty, editor.value, href);
+        if (res && res.kind === "opened") {
+          await loadIntoEditor(res.text, res.title, openedOpts(res));
+        }
+        if (res) applyNavState(res);
+      } catch (e) { log("openLink failed: " + e); }
+    });
+  }
+
+  // The browser's "open in new tab", which here is a window of its own. Nim
+  // sorts the link exactly as it sorts a plain click - a web address or a
+  // picture still goes to the desktop, a program is still refused - and only a
+  // document this window would have opened itself goes to a new window
+  // instead. Nothing here changes either way: not the document, not where it
+  // is scrolled to, not the back and forward arrows. So there is nothing to
+  // ask about unsaved changes, and nothing to apply from the answer.
+  async function followLinkElsewhere(href) {
+    try { await window.openLinkInNewWindow(href); }
+    catch (e) { log("openLinkInNewWindow failed: " + e); }
+  }
+
+  // The link in the rendered document an event happened on, if any. Links in
+  // an SVG count when they carry a plain href, as they do for a click.
+  function linkAt(target) {
+    if (!(target instanceof Element)) return null;
+    const a = target.closest("a[href]");
+    return a && reading.contains(a) ? a : null;
+  }
+
+  // Do what a link means. `elsewhere` is the middle button's version (and
+  // Ctrl+click's): see followLinkElsewhere. A link to a heading in this same
+  // document jumps there either way - a new window could only show this
+  // document again, from the top.
+  function activateLink(a, elsewhere) {
     const href = (a.getAttribute("href") || "").trim();
     if (!href) return;
     if (href.charAt(0) === "#") {
       if (!gotoAnchor(href.slice(1))) log("no heading matches " + href);
       return;
     }
-    followLink(href);
+    if (elsewhere) followLinkElsewhere(href);
+    else followLink(href);
+  }
+
+  reading.addEventListener("click", (ev) => {
+    const a = linkAt(ev.target);
+    if (!a) return;
+    ev.preventDefault();
+    // Only the primary button follows a link from here. The middle button is
+    // dealt with on its own press and release (with the autoscroll, below),
+    // and an engine that reports a middle click as a click as well must not
+    // get the document replaced on top of opening a new window. Ctrl+click is
+    // the other browser habit for "somewhere else", so it does the same as the
+    // middle button.
+    if (ev.button !== 0) return;
+    activateLink(a, ev.ctrlKey || ev.metaKey);
   });
 
   /* ---- Dirty / title --------------------------------------------------- */
@@ -575,19 +636,159 @@
     try { applyNavState(await window.navState()); } catch (e) {}
   }
 
-  async function navigate(forward) {
-    const btn = forward ? btnNavFwd : btnNavBack;
-    if (btn && btn.disabled) return;
-    try {
-      const res = await (forward ? window.navForward(dirty, editor.value)
-                                 : window.navBack(dirty, editor.value));
-      if (res && res.opened) await loadIntoEditor(res.text, res.title, { view: res.view });
-      applyNavState(res && res.opened ? res : await window.navState());
-    } catch (e) { log("history navigation failed: " + e); }
+  function navigate(forward) {
+    return inDocQueue(async () => {
+      // Checked when this step's turn comes, not when it was asked for: the
+      // steps queued ahead of it may have reached the end of the chain.
+      const btn = forward ? btnNavFwd : btnNavBack;
+      if (btn && btn.disabled) return;
+      try {
+        const res = await (forward ? window.navForward(dirty, editor.value)
+                                   : window.navBack(dirty, editor.value));
+        if (res && res.opened) await loadIntoEditor(res.text, res.title, openedOpts(res));
+        applyNavState(res && res.opened ? res : await window.navState());
+      } catch (e) { log("history navigation failed: " + e); }
+    });
   }
 
   if (btnNavBack) btnNavBack.addEventListener("click", () => navigate(false));
   if (btnNavFwd) btnNavFwd.addEventListener("click", () => navigate(true));
+
+  /* ---- Where you were in each document --------------------------------- */
+  // Back and Forward put you back where you were, the way a browser does: each
+  // visit in the chain keeps its own place. Nim gives every visit an id that is
+  // never handed out twice (`entry`, on every answer that carries the arrows),
+  // and the place is kept here against that id rather than against the file,
+  // because the same file visited twice is two visits with a place each. A
+  // fresh open is always a fresh id with nothing kept for it, so a link, Open,
+  // or a recent file still starts at the top; only stepping back or forward
+  // onto a visit already made finds a place waiting.
+
+  const places = new Map();   // entry id -> {previewScroll, editorScroll, selStart, selEnd}
+  const PLACES_MAX = 400;     // the chain itself keeps 200 visits; room for them all
+  let shownEntry = null;      // the visit on show; null when what is on show is
+                              // not one (a new document, dropped content)
+
+  function entryOf(res) {
+    return res && typeof res.entry === "number" && res.entry > 0 ? res.entry : null;
+  }
+
+  // What a document Nim has just opened is loaded with: the view it is read in,
+  // and which visit in the chain it is.
+  function openedOpts(res) {
+    return { view: res.view, entry: entryOf(res) };
+  }
+
+  // A place in the preview that is being put back but may not have been
+  // reached yet: {target, lastSet}, where it is meant to be and where the
+  // preview actually ended up the last time it was put there. See previewPlace.
+  let pendingPlace = null;
+
+  // Where the preview is, for keeping. Normally that is simply its scroll
+  // position. But a place being put back is cut short until the pictures above
+  // it arrive (see settlePreview), and leaving before then - a second Back in
+  // quick succession - must keep the place it was on its way to, not the
+  // cut-short one, or every quick pass through a document would ratchet its
+  // place up towards the top. Once the reader has moved the page themselves,
+  // where they moved it to is the place.
+  function previewPlace() {
+    const at = preview.scrollTop;
+    const p = pendingPlace;
+    return p && Math.abs(at - p.lastSet) <= 1 ? p.target : at;
+  }
+
+  // Keep the place of the document on show against its visit, just before
+  // something else replaces it. A pane the current view hides has no scroll
+  // position to read (it reads as the top), so none is kept for it rather than
+  // a wrong one. Kept newest last, so the oldest go first past the bound.
+  function rememberPlace() {
+    if (shownEntry === null) return;
+    places.delete(shownEntry);
+    places.set(shownEntry, {
+      previewScroll: currentView === "text" ? null : previewPlace(),
+      editorScroll: currentView === "preview" ? null : editor.scrollTop,
+      selStart: editor.selectionStart,
+      selEnd: editor.selectionEnd,
+    });
+    while (places.size > PLACES_MAX) places.delete(places.keys().next().value);
+  }
+
+  // The document on show has become a different visit without being replaced:
+  // a Save As in a refresh's prompt put it in the chain under its new name. Its
+  // place so far stays with the visit it is leaving, and is kept against the
+  // new one from now on.
+  function adoptVisit(entry) {
+    if (entry === null || entry === shownEntry) return;
+    rememberPlace();
+    shownEntry = entry;
+  }
+
+  // A place in the preview is put back the moment the document is on screen,
+  // but a preview with pictures in it has not finished growing by then: each
+  // picture gets its bytes from Nim after the render (and an http one from the
+  // network), and takes up no room until it has loaded. Meanwhile a place far
+  // down the document is cut short at the bottom of what has loaded so far,
+  // and an engine that anchors the scroll to the content in view (the one
+  // behind WebView2 does) moves it as pictures above it arrive. So the place
+  // is applied again each time a picture finishes, for a few seconds - and the
+  // moment the reader scrolls, clicks, or presses a key, that stops, so it
+  // never drags the page away from someone who has already started reading.
+  const SETTLE_MS = 4000;
+  const TAKEOVER_EVENTS = ["wheel", "mousedown", "keydown", "touchstart"];
+  let settling = null;   // {target, stop} of a restore still being kept in place
+
+  function stopSettling() {
+    if (settling) settling.stop();
+  }
+
+  function settlePreview(target, hydrated) {
+    stopSettling();
+    let done = false;
+    const pending = { target: target, lastSet: preview.scrollTop };
+    pendingPlace = pending;
+    const apply = () => {
+      if (done) return;
+      preview.scrollTop = target;
+      pending.lastSet = preview.scrollTop;
+    };
+    const onPicture = (ev) => {
+      if (ev.target && ev.target.tagName === "IMG") apply();
+    };
+    const me = {
+      target: target,
+      stop: () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        for (const t of TAKEOVER_EVENTS) window.removeEventListener(t, me.stop, true);
+        reading.removeEventListener("load", onPicture, true);
+        reading.removeEventListener("error", onPicture, true);
+        if (settling === me) settling = null;
+        // Reached: from here on the preview's own position is the place. Not
+        // reached (the reader took over, or time ran out first): previewPlace
+        // still answers with the target until the page is actually moved.
+        if (pendingPlace === pending && Math.abs(preview.scrollTop - target) <= 1) {
+          pendingPlace = null;
+        }
+      },
+    };
+    settling = me;
+    const timer = setTimeout(me.stop, SETTLE_MS);
+    for (const t of TAKEOVER_EVENTS) {
+      window.addEventListener(t, me.stop, { capture: true, passive: true });
+    }
+    // load and error do not bubble, so the preview hears them in the capture
+    // phase: one listener for every picture, including a placeholder that
+    // replaces one that failed.
+    reading.addEventListener("load", onPicture, true);
+    reading.addEventListener("error", onPicture, true);
+    hydrated.then(() => {
+      if (done) return;
+      apply();   // every picture has its source by now
+      // Nothing left to load: the document is as tall as it is going to get.
+      if (Array.from(reading.querySelectorAll("img")).every((el) => el.complete)) me.stop();
+    });
+  }
 
   /* ---- "This file is empty" watermark ---------------------------------- */
   // Only in Preview-only view: in Split the editor is right there, so a blank
@@ -1473,12 +1674,14 @@
     catch (e) { log("recentState failed: " + e); }
   }
 
-  async function openRecent(path) {
-    try {
-      const res = await window.openPath(dirty, editor.value, path);
-      if (res && res.opened) await loadIntoEditor(res.text, res.title, { view: res.view });
-      applyNavState(res);
-    } catch (e) { log("opening a recent file failed: " + e); }
+  function openRecent(path) {
+    return inDocQueue(async () => {
+      try {
+        const res = await window.openPath(dirty, editor.value, path);
+        if (res && res.opened) await loadIntoEditor(res.text, res.title, openedOpts(res));
+        applyNavState(res);
+      } catch (e) { log("opening a recent file failed: " + e); }
+    });
   }
 
   async function forgetRecent(path) {
@@ -1500,11 +1703,26 @@
     forgetRecent(row.getAttribute("data-recent"));
   }, true);
 
-  async function doFileAction(action) {
+  // The actions that only start something elsewhere, or only open a panel,
+  // need not wait their turn behind a document change.
+  const OUTSIDE_DOC_QUEUE = ["new-window", "settings"];
+
+  function doFileAction(action) {
+    if (OUTSIDE_DOC_QUEUE.includes(action)) return fileActionNow(action);
+    return inDocQueue(() => fileActionNow(action));
+  }
+
+  async function fileActionNow(action) {
     try {
       if (action === "new") {
         const res = await window.menuNew(dirty, editor.value);
         if (res && res.ok) {
+          // A blank document is not a visit in the chain: the one it replaces
+          // keeps its place, and nothing is kept for this one.
+          stopSettling();
+          rememberPlace();
+          pendingPlace = null;
+          shownEntry = null;
           editor.value = "";
           setTitle(res.title, false);
           await doRender();
@@ -1520,16 +1738,27 @@
         await window.newWindow();
       } else if (action === "open") {
         const res = await window.menuOpen(dirty, editor.value);
-        if (res && res.opened) await loadIntoEditor(res.text, res.title, { view: res.view });
+        if (res && res.opened) await loadIntoEditor(res.text, res.title, openedOpts(res));
         applyNavState(res);
       } else if (action === "reload") {
         // Nim asks what to do about unsaved changes and reports what is on disk
         // now. Keeping the caret and the scroll makes this a refresh rather than
         // a reopen: you carry on reading where you were.
         const res = await window.reloadFile(dirty, editor.value);
-        if (res && res.ok) {
-          await loadIntoEditor(res.text, res.title, { keepPosition: true });
+        if (!res) return;
+        // `moved`: a Save As in the prompt made the document on show a new
+        // visit in the chain. Nothing else changes which visit it is - least
+        // of all for a new document saved for the first time, which is no
+        // visit at all and must not be handed the chain's current one.
+        const movedTo = res.moved ? entryOf(res) : null;
+        if (res.ok) {
+          await loadIntoEditor(res.text, res.title, { keepPosition: true, entry: movedTo });
+        } else if (movedTo !== null) {
+          // Saved under its new name, then could not be read back from it.
+          adoptVisit(movedTo);
+          setTitle(res.title, false);
         }
+        applyNavState(res);
       } else if (action === "save") {
         const res = await window.menuSave(editor.value);
         if (res && res.saved) { setTitle(res.title, false); await doRender(); }
@@ -1569,49 +1798,93 @@
     return m ? m[1] : "";
   }
 
+  // `opts`: `view`, the view to read it in; `entry`, the visit in the chain it
+  // is (missing or null for content that is no visit at all); `keepPosition`,
+  // for a reload of the document already on show.
   async function loadIntoEditor(text, title, opts) {
-    // A reload of the same document keeps you where you were; opening a
-    // different one starts at the top of it.
-    const keep = !!(opts && opts.keepPosition);
-    const caret = keep ? Math.min(editor.selectionStart, text.length) : 0;
-    const editorScroll = keep ? editor.scrollTop : 0;
-    const previewScroll = keep ? preview.scrollTop : 0;
+    opts = opts || {};
+    stopSettling();
+    // A reload of the same document keeps you where you were. Anything else is
+    // a different document: the one leaving has its place kept against its
+    // visit first, and the one arriving gets back the place kept for its own
+    // visit if there is one - which only a step back or forward can find - or
+    // starts at the top.
+    const keep = !!opts.keepPosition;
+    const entry = entryOf(opts);
+    if (!keep) {
+      rememberPlace();
+      shownEntry = entry;
+    } else {
+      // A refresh passes an entry only when a Save As in its prompt made the
+      // document a new visit.
+      adoptVisit(entry);
+    }
+    const place = !keep && entry !== null ? (places.get(entry) || null) : null;
+    const clamp = (n) => Math.max(0, Math.min(n || 0, text.length));
+    let selStart = 0, selEnd = 0, editorScroll = 0, previewScroll = 0;
+    if (keep) {
+      selStart = selEnd = clamp(editor.selectionStart);
+      editorScroll = editor.scrollTop;
+      previewScroll = previewPlace();
+    } else if (place) {
+      selStart = clamp(place.selStart);
+      selEnd = Math.max(selStart, clamp(place.selEnd));
+      editorScroll = place.editorScroll;    // null: the editor was hidden then
+      previewScroll = place.previewScroll;  // null: the preview was hidden then
+    }
+    pendingPlace = null;   // whatever was being put back belonged to what is leaving
     editor.value = text;
-    editor.selectionStart = editor.selectionEnd = caret;
-    editor.scrollTop = editorScroll;
+    editor.selectionStart = selStart;
+    editor.selectionEnd = selEnd;
+    editor.scrollTop = editorScroll || 0;   // again below, once it is surely visible
     setTitle(title, false);
     // Render before revealing the pane the document belongs in, or switching
     // into Preview would show the previous document until this finished.
     await doRender();
+    const hydrated = hydration;   // this render's pictures, for settlePreview
     // The view this document was last read in, decided by Nim from the recent
     // files list. Deliberately not persisted: honoring a document's own view is
     // not the user choosing one, and it must not become what the next blank
     // document falls back to.
-    if (opts && opts.view && opts.view !== currentView) setView(opts.view, false, true);
+    if (opts.view && opts.view !== currentView) setView(opts.view, false, true);
     // Auto-detect reads the document, so it has to be re-read for this one.
     await refreshIndent(text);
-    if (keep) preview.scrollTop = previewScroll;
-    else preview.scrollTop = 0;
+    // Scroll positions go on only now, with the document's own view on screen:
+    // a pane that is hidden cannot take one.
+    // A reload that changed the document rebuilt its pictures too, so it is
+    // held in place the same way.
+    preview.scrollTop = previewScroll || 0;
+    if ((place || keep) && previewScroll) settlePreview(previewScroll, hydrated);
     await resetHistory(editor.value);
-    editor.focus();
+    // Focusing a text box scrolls it to its caret, which would undo the
+    // editor's own place whenever the caret was left out of sight (scrolled
+    // away from with the wheel). So focus without scrolling, then put the
+    // place on, for an engine that scrolls regardless.
+    editor.focus({ preventScroll: true });
+    editor.scrollTop = editorScroll || 0;
     findTextReplaced();
   }
 
-  async function openDroppedPath(path) {
+  function openDroppedPath(path) {
     log("drop: opening path " + path);
-    try {
-      const res = await window.openPath(dirty, editor.value, path);
-      if (res && res.opened) await loadIntoEditor(res.text, res.title, { view: res.view });
-      applyNavState(res);
-    } catch (e) { log("drop openPath failed: " + e); }
+    return inDocQueue(async () => {
+      try {
+        const res = await window.openPath(dirty, editor.value, path);
+        if (res && res.opened) await loadIntoEditor(res.text, res.title, openedOpts(res));
+        applyNavState(res);
+      } catch (e) { log("drop openPath failed: " + e); }
+    });
   }
-  async function openDroppedFile(file) {
-    try {
-      const text = await file.text();
-      log("drop: read content of " + (file.name || "?") + " (" + text.length + " chars)");
-      const res = await window.loadDropped(dirty, editor.value, file.name || "");
-      if (res && res.ok) await loadIntoEditor(text, res.title, { view: res.view });
-    } catch (e) { log("drop content read failed: " + e); }
+  function openDroppedFile(file) {
+    return inDocQueue(async () => {
+      try {
+        const text = await file.text();
+        log("drop: read content of " + (file.name || "?") + " (" + text.length + " chars)");
+        const res = await window.loadDropped(dirty, editor.value, file.name || "");
+        // Content with no file behind it is no visit in the chain: no entry.
+        if (res && res.ok) await loadIntoEditor(text, res.title, { view: res.view });
+      } catch (e) { log("drop content read failed: " + e); }
+    });
   }
 
   // The native GTK drop handler (Linux) calls this with a real filesystem path,
@@ -1935,9 +2208,22 @@
     if (find.open) closeFind();
   });
 
-  /* ---- Middle-click autoscroll (like a Windows browser) ---------------- */
+  /* ---- The middle button in the preview -------------------------------- */
+  // Two things, as in a browser: pressed on a link it opens that link
+  // somewhere else (see followLinkElsewhere), and pressed anywhere else it
+  // starts drag-to-scroll, the way a Windows browser does.
+  //
+  // The link is opened on the release, and only when the release is over the
+  // same link it went down on - a press that wanders off before letting go is
+  // a press changed into nothing, as it is with any button. That is decided
+  // from mousedown and mouseup alone, which every engine reports for every
+  // button. Whether a middle click also arrives as `auxclick`, as `click`, or
+  // not at all differs between engines and their versions, so neither is
+  // relied on: both are only ever cancelled here, which is also what stops the
+  // engine's own idea of a middle click on a link (WebView2 would open it in a
+  // browser window of its own).
 
-  (function initAutoscroll() {
+  (function initMiddleButton() {
     const scroller = preview; // #preview is the scroll container
     const marker = $("autoscroll-marker");
     let active = false, anchorX = 0, anchorY = 0, curX = 0, curY = 0, raf = null;
@@ -1964,14 +2250,59 @@
       document.body.classList.remove("autoscrolling");
     }
 
-    // While active, any mouse press exits. Otherwise a middle press inside the
-    // preview starts it. Capture phase so we win before default handling.
+    let pressedLink = null;     // the link a middle press went down on, until its release
+    let pressStopped = false;   // the latest press only stopped the autoscroll
+    let pressStoppedTimer = null;
+
+    function forgetStopPress() {
+      pressStopped = false;
+      if (pressStoppedTimer) { clearTimeout(pressStoppedTimer); pressStoppedTimer = null; }
+    }
+
+    // While autoscroll is on, any press just stops it - and that is all it
+    // does: it neither opens a link nor starts scrolling again. Otherwise a
+    // middle press in the preview either waits on a link for its release or
+    // starts the autoscroll. The engine's own handling of a middle press -
+    // pasting the primary selection on Linux, a native autoscroll - is
+    // cancelled either way. Capture phase, so this runs before anything else.
     document.addEventListener("mousedown", (ev) => {
-      if (active) { ev.preventDefault(); stop(); return; }
-      if (ev.button === 1 && scroller.contains(ev.target)) { ev.preventDefault(); start(ev.clientX, ev.clientY); }
+      pressedLink = null;
+      forgetStopPress();
+      if (active) { ev.preventDefault(); stop(); pressStopped = true; return; }
+      if (ev.button !== 1 || !scroller.contains(ev.target)) return;
+      ev.preventDefault();
+      const a = linkAt(ev.target);
+      if (a) { pressedLink = a; return; }
+      start(ev.clientX, ev.clientY);
     }, true);
-    // Suppress the browser's own middle-click behavior (native autoscroll/paste).
-    scroller.addEventListener("auxclick", (ev) => { if (ev.button === 1) ev.preventDefault(); });
+    window.addEventListener("mouseup", (ev) => {
+      // The clicks a release makes arrive straight after it; give them a
+      // moment, then let the stopping press go so it can swallow nothing else.
+      if (pressStopped && !pressStoppedTimer) {
+        pressStoppedTimer = setTimeout(forgetStopPress, 400);
+      }
+      if (ev.button !== 1 || !pressedLink) return;
+      const a = pressedLink;
+      pressedLink = null;
+      ev.preventDefault();
+      if (linkAt(ev.target) === a) activateLink(a, true);
+    }, true);
+    window.addEventListener("blur", () => { pressedLink = null; forgetStopPress(); });
+    // The clicks that end a press which only stopped the autoscroll do nothing
+    // at all, wherever they land: not follow a link, not press the Back arrow
+    // or a view button, not open the File menu. And a middle click, however the
+    // engine reports it, is never left to the engine.
+    function swallow(ev) {
+      if (pressStopped) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        return;
+      }
+      if (ev.button === 1 && scroller.contains(ev.target)) ev.preventDefault();
+    }
+    window.addEventListener("click", swallow, true);
+    window.addEventListener("auxclick", swallow, true);
+    window.addEventListener("dblclick", swallow, true);
     window.addEventListener("mousemove", (ev) => {
       if (!active) return;
       curX = ev.clientX; curY = ev.clientY;
@@ -2015,16 +2346,18 @@
     // A file passed on the command line (e.g. opened from the file manager).
     // Nim has already read it; a path that does not exist yet comes back empty
     // and is written on the first save, so the editor just shows it either way.
-    try {
-      const sf = await window.startupFile();
-      if (sf && sf.path) {
-        await loadIntoEditor(sf.text || "", sf.title || "", { view: sf.view });
-        if (sf.created) log("new file " + sf.path);
-      }
-      // Nothing to do when there is no startup file, or when the one named could
-      // not be read: the window already came up in the view an empty document
-      // gets, which is what is open in both cases.
-    } catch (e) { log("startup file open failed: " + e); }
+    await inDocQueue(async () => {
+      try {
+        const sf = await window.startupFile();
+        if (sf && sf.path) {
+          await loadIntoEditor(sf.text || "", sf.title || "", openedOpts(sf));
+          if (sf.created) log("new file " + sf.path);
+        }
+        // Nothing to do when there is no startup file, or when the one named
+        // could not be read: the window already came up in the view an empty
+        // document gets, which is what is open in both cases.
+      } catch (e) { log("startup file open failed: " + e); }
+    });
     await refreshNavState();
     await refreshIndent();
     await resetHistory(editor.value);
@@ -2107,8 +2440,8 @@
       const a = links[selectorIndex || 0];
       if (!a) return { clicked: false };
       a.click();
-      // The click hands off to an async chain; give it time to land.
-      await new Promise((r) => setTimeout(r, 700));
+      // The click queues the whole open; wait for it to have landed.
+      await docQueue.catch(() => {});
       return {
         clicked: true,
         title: baseTitle,
@@ -2132,11 +2465,51 @@
     // Finish an openPath() the way the real callers do, so the title, history
     // arrows, and render all end up where they would in normal use.
     loadOpened: async function (res) {
-      await loadIntoEditor(res.text, res.title, { view: res.view });
+      await inDocQueue(() => loadIntoEditor(res.text, res.title, openedOpts(res)));
       applyNavState(res);
       return { title: baseTitle, text: editor.value };
     },
     gotoAnchor: function (fragment) { return gotoAnchor(fragment); },
+    // Where the document on show is, and which visit it is, for the checks on
+    // Back and Forward putting you back where you were.
+    place: function () {
+      return {
+        entry: shownEntry,
+        previewScroll: preview.scrollTop,
+        previewMax: preview.scrollHeight - preview.clientHeight,
+        editorScroll: editor.scrollTop,
+        selStart: editor.selectionStart,
+        selEnd: editor.selectionEnd,
+        settling: !!settling,
+        autoscrolling: document.body.classList.contains("autoscrolling"),
+      };
+    },
+    scrollPreview: function (y) { preview.scrollTop = y; return preview.scrollTop; },
+    // Resolves once every document change asked for so far has finished.
+    docIdle: function () { return docQueue.catch(() => {}); },
+    // Hold back every picture until released, starting from an empty cache so
+    // the next render's pictures really do arrive late.
+    holdImages: function () {
+      let release = null;
+      const promise = new Promise((r) => { release = r; });
+      imageHold = { promise: promise, release: release };
+      imageCache.clear();
+      imageCacheBytes = 0;
+      return true;
+    },
+    releaseImages: function () {
+      const h = imageHold;
+      imageHold = null;
+      if (h) h.release();
+      return true;
+    },
+    // The preview's position once its pictures have all loaded (or given up)
+    // and been laid out: where a restored place has to have ended up.
+    previewSettled: async function () {
+      await window.__zm.imagesLoaded();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return preview.scrollTop;
+    },
     // Whether the "this file is empty" watermark is on show right now.
     emptyHintShown: function () { return emptyHint && !emptyHint.hidden; },
     recentMenu: async function () {

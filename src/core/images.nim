@@ -131,15 +131,35 @@ func fileUrlToPath*(url: string): string =
     p = p[1 .. ^1]
   p
 
+func hasControlChars*(s: string): bool =
+  ## Whether a string has a control character in it, a NUL above all. No file a
+  ## document means to point at is named with one, and a name that has one
+  ## means different things to different layers: the operating system stops
+  ## reading a name at a NUL, so `tool.jar%00.pdf` looks like a PDF to every
+  ## check made on the string here and is `tool.jar` by the time it reaches the
+  ## filesystem or the program that opens it.
+  for c in s:
+    if ord(c) < 0x20 or ord(c) == 0x7f: return true
+  false
+
+func decodedLocalPath*(src: string): string =
+  ## A local link or image source with everything that encodes it undone - the
+  ## entities, a `file://` prefix, the percent escapes - but not yet resolved
+  ## against any directory. What the name really is, for checking before use.
+  result = decodeEntities(src.strip())
+  if schemeOf(result) == "file":
+    result = fileUrlToPath(result)
+  result = percentDecode(result)
+
 proc resolvePath*(src, baseDir: string): string =
   ## Turn an `<img src>` that points at the local filesystem into an absolute
   ## path, resolving a relative one against `baseDir` (the directory of the
-  ## document being edited). Returns "" when there is nothing to resolve.
-  var p = decodeEntities(src.strip())
-  if schemeOf(p) == "file":
-    p = fileUrlToPath(p)
-  p = percentDecode(p)
-  if p.len == 0:
+  ## document being edited). Returns "" when there is nothing to resolve - and
+  ## when the decoded name has a control character in it (see
+  ## `hasControlChars`), so no caller can be handed a path that names one file
+  ## to its checks and another to the system.
+  var p = decodedLocalPath(src)
+  if p.len == 0 or hasControlChars(p):
     return ""
   if p.startsWith("~"):
     try: p = expandTilde(p)

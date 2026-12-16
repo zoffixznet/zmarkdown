@@ -105,6 +105,16 @@ suite "what another window inherits":
     let l = parseLaunch(["--", "-a.md", "-b.md"])
     check l.siblingArgs("-b.md") == @["--", "-b.md"]
 
+  test "a window opened for a linked file gets the switches and the file":
+    check windowArgs(["--no-gpu", "--verbose"], "/home/me/b.md") ==
+      @["--no-gpu", "--verbose", "/home/me/b.md"]
+    check windowArgs([], "/home/me/b.md") == @["/home/me/b.md"]
+
+  test "a linked file that starts with a dash is kept safe behind --":
+    check windowArgs(["--gpu"], "-notes.md") == @["--gpu", "--", "-notes.md"]
+    # ...and is opened, not mistaken for a switch, by the window it starts.
+    check parseLaunch(windowArgs(["--gpu"], "-notes.md")).files == @["-notes.md"]
+
 suite "file paths as given by desktops":
   test "a plain path is left alone":
     check normalizeFilePath("notes.md") == "notes.md"

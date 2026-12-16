@@ -86,6 +86,29 @@ suite "path resolution":
   test "nothing to resolve":
     check resolvePath("", "/docs") == ""
 
+  test "a name with a control character in it resolves to nothing":
+    # `%00` decodes to a NUL, and the system stops reading a name there:
+    # `tool.jar%00.pdf` would pass every check as a PDF and then open the jar.
+    check resolvePath("tool.jar%00.pdf", "/docs") == ""
+    check resolvePath("/docs/setup.exe%00.png", "/elsewhere") == ""
+    check resolvePath("file:///docs/tool.jar%00.pdf", "/elsewhere") == ""
+    check resolvePath("a%0Ab.md", "/docs") == ""
+    check resolvePath("a%7Fb.png", "/docs") == ""
+    check resolvePath("a\x01b.png", "/docs") == ""
+    # A plain percent sign, or an escape that decodes to ordinary text, is fine.
+    check resolvePath("100%.png", "/docs") == "/docs/100%.png".unixToNativePath
+    check resolvePath("caf%C3%A9.png", "/docs") == "/docs/café.png".unixToNativePath
+
+  test "control characters are told apart from everything else":
+    check hasControlChars("a\0b")
+    check hasControlChars("a\tb")
+    check hasControlChars("a\x7Fb")
+    check not hasControlChars("plain name.md")
+    check not hasControlChars("café ü.md")
+    check hasControlChars(decodedLocalPath("tool.jar%00.pdf"))
+    check hasControlChars(decodedLocalPath("file:///x/a%01b.md"))
+    check not hasControlChars(decodedLocalPath("a%20b.md"))
+
 suite "mime types":
   test "by extension":
     check mimeForExt(".png") == "image/png"
@@ -130,6 +153,13 @@ suite "rewriting a rendered fragment":
   test "an absolute path works too":
     let html = rewriteImages("<img src=\"" & pngPath & "\">", "", reg)
     check html.contains("data-zm-img=\"")
+
+  test "a name hiding a NUL is a missing image, not the file before the NUL":
+    # pic.png is right there; the NUL must not let `pic.png%00.svg` reach it.
+    let html = rewriteImages("<img src=\"pic.png%00.svg\" alt=\"x\">", tmpDir, reg)
+    check not html.contains("data-zm-img=")
+    check html.contains("data-zm-missing=\"Image not found")
+    check reg.len == 0
 
   test "a missing file becomes a placeholder that explains itself":
     let html = rewriteImages("<img src=\"nope.png\" alt=\"x\">", tmpDir, reg)

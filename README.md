@@ -241,6 +241,13 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
   it. A link to a heading in the same document (`[see below](#build-from-source)`) scrolls
   there. Links to programs and installers are refused rather than opened: clicking a link
   in a document somebody else wrote should never be able to start something.
+- **Opening a link in a new window.** Middle-click a link in the rendered pane, or
+  **Ctrl+click** it, and the linked document opens in a ZMarkdown window of its own, the
+  way a browser opens a link in a new tab. The window you clicked in stays exactly as it
+  was — same document, same place in it, same back and forward history — so there is
+  nothing to save first. Every other kind of link goes where a plain click would send it:
+  web addresses, pictures, and folders to your desktop, and a link to a heading in the
+  same document to that heading.
 - **Copying from the preview.** Select text in the rendered pane and copy it, and the
   clipboard gets the document's own markup, not this window's rendering of it: a heading is
   a heading, a list is a list, a code block is a code block, with none of the fonts and
@@ -253,9 +260,12 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
 - **Back and forward.** The two arrows beside the view buttons walk the documents you have
   opened this session, the way a browser's do — so following a link into another file and
   then coming back is two clicks, not a trip through the open dialog. **Alt+Left** and
-  **Alt+Right** do the same. Opening something new from part-way back drops what was ahead
-  of you, again like a browser. The chain lasts as long as the window does; it is not saved
-  between runs.
+  **Alt+Right** do the same. Each document comes back where you left it: scrolled to the
+  same place, with the cursor where it was, even when its pictures take a moment to load.
+  Opening a document afresh — from a link, Open, or the recent files — starts at the top,
+  even one you have read before. Opening something new from part-way back drops what was
+  ahead of you, again like a browser. The chain lasts as long as the window does; it is
+  not saved between runs.
 - **Recent files.** The File menu lists the files you opened most recently, newest first,
   by name, with the full path when you hover one; anything past the first ten sits behind
   **More recent files**. Hovering a file and pressing **Delete** forgets that one — along
@@ -292,9 +302,12 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
 - **Drag and drop.** Drop a markdown file onto the window to open it. Setting ZMarkdown as
   the handler for markdown files also lets you open them by double-clicking in your file
   manager.
-- **Middle-click autoscroll.** Middle-click in the rendered pane to start drag-to-scroll,
-  like a web browser: a round marker follows the cursor and the pane scrolls by how far you
-  move from the click point. Click again, press a key, or use the wheel to stop.
+- **Middle-click autoscroll.** Middle-click anywhere in the rendered pane except on a link
+  to start drag-to-scroll, like a web browser: a round marker follows the cursor and the
+  pane scrolls by how far you move from the click point. Click again, press a key, or use
+  the wheel to stop; that click only stops the scrolling, wherever it lands — on a link or
+  a toolbar button alike.
+  Middle-clicking a link opens it in a new window instead.
 - **Where the file is.** The title says the whole path, not just the file name —
   "ZMarkdown - ~/dev/notes/plan.md" in the window title and the taskbar, and the same path
   at the right-hand end of the toolbar. Two projects with a README each are told apart at
@@ -365,7 +378,9 @@ everything else opens in the view you last picked by hand.
   table of contents links to. Bare-URL autolinking is not rendered.
 - Following a link to another document replaces what is in the window, exactly as opening
   that file would: ZMarkdown edits one document at a time and has no tabs. Unsaved changes
-  are guarded first, as they are everywhere else.
+  are guarded first, as they are everywhere else. To keep the current document as well,
+  middle-click (or Ctrl+click) the link instead: the linked document opens in a window of
+  its own.
 - Back and forward walk only the files opened in the running window. A new empty document
   is not a place the arrows can return to, and the chain is gone when the window closes.
 - Find and replace matches literal text only; there is no regular-expression mode. In a

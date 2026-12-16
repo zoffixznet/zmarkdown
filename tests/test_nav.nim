@@ -128,3 +128,100 @@ suite "the chain is bounded":
     for _ in 1 ..< MaxNavEntries: h.goBack()
     check h.current == "/f5.md"
     check not h.canBack
+
+suite "every entry has an id of its own":
+  # The page remembers where you were in a document against the entry's id, so
+  # the ids are what make Back land where you left off. They must tell apart
+  # two visits to the same file, stay put while the chain is walked, and never
+  # be handed out twice.
+
+  test "an empty chain has no current id":
+    var h = initNavHistory()
+    check h.currentId == 0
+    h.push("")
+    check h.currentId == 0
+
+  test "the same file opened twice gets two different ids":
+    var h = initNavHistory()
+    h.push("/a.md")
+    h.push("/b.md")
+    h.push("/a.md")
+    let ids = h.entryIds
+    check ids.len == 3
+    check ids[0] > 0
+    check ids[0] != ids[2]
+    check ids[0] != ids[1] and ids[1] != ids[2]
+    check h.currentId == ids[2]
+
+  test "ids do not change as the chain is walked":
+    var h = initNavHistory()
+    h.push("/a.md")
+    let a = h.currentId
+    h.push("/b.md")
+    let b = h.currentId
+    h.push("/c.md")
+    let c = h.currentId
+    h.goBack()
+    check h.currentId == b
+    h.goBack()
+    check h.currentId == a
+    h.goForward()
+    check h.currentId == b
+    h.goForward()
+    check h.currentId == c
+    check h.entryIds == @[a, b, c]
+
+  test "opening from part-way back gives a brand-new id, not an abandoned one":
+    var h = initNavHistory()
+    h.push("/a.md")
+    let a = h.currentId
+    h.push("/b.md")
+    let b = h.currentId
+    h.push("/c.md")
+    let c = h.currentId
+    h.goBack()
+    h.goBack()
+    # B and C are dropped. D must not inherit either of their ids, or a place
+    # remembered for B would be restored in D.
+    h.push("/d.md")
+    let d = h.currentId
+    check d != a and d != b and d != c
+    check d > c
+    check h.entryIds == @[a, d]
+    # ...and opening B again is a new visit too, not the abandoned one.
+    h.push("/b.md")
+    check h.currentId != b
+    check h.entryIds.len == 3
+
+  test "dropping the oldest at the cap keeps every id with its own path":
+    var h = initNavHistory()
+    var idOf: seq[(string, int)]
+    for i in 0 .. MaxNavEntries + 4:
+      let p = "/f" & $i & ".md"
+      h.push(p)
+      idOf.add((p, h.currentId))
+    check h.entryIds.len == h.chain.len
+    check h.chain.len == MaxNavEntries
+    # The five oldest fell off, and each survivor still has the id it was
+    # pushed with.
+    for k in 0 ..< h.chain.len:
+      check h.chain[k] == idOf[k + 5][0]
+      check h.entryIds[k] == idOf[k + 5][1]
+    check h.currentId == idOf[^1][1]
+    # Walking all the way back still reports the id that goes with each path.
+    for _ in 1 ..< MaxNavEntries: h.goBack()
+    check h.current == "/f5.md"
+    check h.currentId == idOf[5][1]
+    # And a push after the drop is still new.
+    h.push("/fresh.md")
+    check h.currentId > idOf[^1][1]
+
+  test "a chain nobody initialised still numbers its entries from 1":
+    # The app keeps its chain in a plain object field, which starts out
+    # zeroed rather than from initNavHistory.
+    var h: NavHistory
+    check h.currentId == 0
+    h.push("/a.md")
+    check h.currentId == 1
+    h.push("/b.md")
+    check h.entryIds == @[1, 2]

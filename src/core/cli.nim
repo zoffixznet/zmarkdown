@@ -69,12 +69,19 @@ func inheritedFlags*(l: Launch): seq[string] =
   if l.verbose: result.add "--verbose"
   if l.debugOutput: result.add "--debug-output"
 
-func siblingArgs*(l: Launch; file: string): seq[string] =
-  ## The whole command line for a window opening one of the other files given.
-  result = l.inheritedFlags()
+func windowArgs*(flags: openArray[string]; file: string): seq[string] =
+  ## The whole command line for another window that opens one file: the
+  ## switches it inherits, then the file. A file whose name starts with a dash
+  ## goes behind `--`, or the new window would read it as a switch it does not
+  ## know and open nothing.
+  result = @flags
   if file.len > 0 and file[0] == '-':
     result.add "--"
   result.add file
+
+func siblingArgs*(l: Launch; file: string): seq[string] =
+  ## The whole command line for a window opening one of the other files given.
+  windowArgs(l.inheritedFlags(), file)
 
 proc normalizeFilePath*(arg: string): string =
   ## A path as a desktop hands it over: a file:// URL (which is what some file
