@@ -1,0 +1,22 @@
+highlight.js 11.13.0 (BSD 3-Clause; see LICENSE)
+
+Source: the npm package @highlightjs/cdn-assets 11.13.0, the project's own prebuilt
+browser release (https://github.com/highlightjs/highlight.js).
+  https://registry.npmjs.org/@highlightjs/cdn-assets/-/cdn-assets-11.13.0.tgz
+  sha256 8e4c711599f5dc4fb4000ab3c3d4fe5ae6d5057405c7e8f99eea7850fa8c3f8c
+
+Files taken from it, unmodified:
+  highlight.min.js        the "common" bundle, 36 languages: bash, c, cpp, csharp,
+                          css, diff, go, graphql, ini (toml), java, javascript,
+                          json, kotlin, less, lua, makefile, markdown, objectivec,
+                          perl, php, php-template, plaintext, python, python-repl,
+                          r, ruby, rust, scss, shell, sql, swift, typescript,
+                          vbnet, wasm, xml (html), yaml
+  languages/*.min.js      extra grammars the common bundle lacks that turn up in
+                          markdown documents: cmake, dart, dockerfile, dos (batch),
+                          elixir, haskell, latex, nginx, nim, powershell, protobuf,
+                          scala
+  LICENSE
+
+The token colours in src/ui/app.css are taken from the package's
+styles/github.css and styles/github-dark.css (same licence).

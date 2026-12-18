@@ -441,6 +441,29 @@ const
   # checkout without generated PNGs still compiles by falling back to empty.
   iconPng = staticRead("ui/assets/icon-128.png")
 
+# The code highlighter (highlight.js, vendored with its notes under
+# src/vendor/highlightjs) and the diagram library (Mermaid, under
+# src/vendor/mermaid). Both are compiled into the binary but kept out of the
+# page: a document with no code in it, or no diagram, should not pay for parsing
+# a library it does not use, and Mermaid alone is about 2.6 MB of script - more
+# than everything else in the page put together. The page asks for each the
+# first time a document it renders needs it (highlighterScript, mermaidScript).
+# The extra grammars register themselves with the highlighter's bundle when they
+# run, so they simply follow it.
+const hljsExtraLanguages = ["cmake", "dart", "dockerfile", "dos", "elixir",
+                            "haskell", "latex", "nginx", "nim", "powershell",
+                            "protobuf", "scala"]
+
+proc readHljsBundle(): string {.compileTime.} =
+  result = staticRead("vendor/highlightjs/highlight.min.js")
+  for name in hljsExtraLanguages:
+    result.add "\n"
+    result.add staticRead("vendor/highlightjs/languages/" & name & ".min.js")
+
+const
+  hljsJs = readHljsBundle()
+  mermaidJs = staticRead("vendor/mermaid/mermaid.min.js")
+
 # ---- Logging ---------------------------------------------------------------
 
 var verbose = false
@@ -962,6 +985,21 @@ proc jsImageData(id: string; req: JsonNode): string =
     return $ %*{"uri": missingImageUri, "error": r.error}
   $ %*{"uri": r.uri, "error": ""}
 
+proc jsHighlighterScript(id: string; req: JsonNode): string =
+  ## highlighterScript() -> the code highlighter's source text, for the page to
+  ## run once, the first time a render has a code block that names a language.
+  ## Escaped for the bridge at the time of asking rather than kept escaped in
+  ## the binary: it happens at most once per window.
+  vlog("handing the page the code highlighter (" & $hljsJs.len & " bytes)")
+  $ %hljsJs
+
+proc jsMermaidScript(id: string; req: JsonNode): string =
+  ## mermaidScript() -> the diagram library's source text, for the page to run
+  ## once, the first time a document on screen has a mermaid block. A window
+  ## that never shows a diagram never pays for parsing it.
+  vlog("handing the page the diagram library (" & $mermaidJs.len & " bytes)")
+  $ %mermaidJs
+
 proc jsApplyEdit(id: string; req: JsonNode): string =
   ## applyEdit(kind, text, selStart, selEnd, indentKind, tabWidth)
   ##   -> {text, selStart, selEnd}
@@ -1133,7 +1171,8 @@ type
     ## user changed. `pfFileView` is the odd one out: it belongs to the open
     ## document rather than to the application, and rides along on the same
     ## write as `pfView` because one view switch settles both.
-    pfView, pfFileView, pfRatio, pfFont, pfColors, pfIndent, pfRecent
+    pfView, pfFileView, pfRatio, pfFont, pfColors, pfIndent, pfRecent,
+    pfPreviewExtras
 
 var
   prefsPending: set[Pref]  ## changes deferred by the write throttle
@@ -1178,6 +1217,9 @@ proc persistPrefs(fields: set[Pref]) =
     disk.indentPref = app.ui.indentPref
     disk.tabWidth = app.ui.tabWidth
   if pfRecent in fields: disk.recentEnabled = app.ui.recentEnabled
+  if pfPreviewExtras in fields:
+    disk.highlightCode = app.ui.highlightCode
+    disk.drawDiagrams = app.ui.drawDiagrams
   if saveState(disk, appStatePath()):
     vlog("preferences saved: " & appStatePath())
   else:
@@ -1333,7 +1375,8 @@ proc jsPersistState(id: string; req: JsonNode): string =
   result = "true"
 
 proc jsSaveSettings(id: string; req: JsonNode): string =
-  ## saveSettings(fontChoice, bgColor, textColor, indentPref, tabWidth). Written
+  ## saveSettings(fontChoice, bgColor, textColor, indentPref, tabWidth,
+  ## highlightCode, drawDiagrams). Written
   ## out as it changes, for the same reason the view mode is - collapsed, since a
   ## color picker being dragged reports every shade it passes through, and so
   ## does a width box being stepped with the arrow keys.
@@ -1348,11 +1391,18 @@ proc jsSaveSettings(id: string; req: JsonNode): string =
       if p.isSome: app.ui.indentPref = p.get
     if req.len >= 5 and req[4].kind == JInt:
       app.ui.tabWidth = clampTabWidth(req[4].getInt())
+    # The last two are optional, so a caller that only knows the first five
+    # leaves these as they are rather than switching them off.
+    if req.len >= 6 and req[5].kind == JBool: app.ui.highlightCode = req[5].getBool()
+    if req.len >= 7 and req[6].kind == JBool: app.ui.drawDiagrams = req[6].getBool()
     if before.fontChoice != app.ui.fontChoice: fields.incl pfFont
     if before.bgColor != app.ui.bgColor or before.textColor != app.ui.textColor:
       fields.incl pfColors
     if before.indentPref != app.ui.indentPref or before.tabWidth != app.ui.tabWidth:
       fields.incl pfIndent
+    if before.highlightCode != app.ui.highlightCode or
+       before.drawDiagrams != app.ui.drawDiagrams:
+      fields.incl pfPreviewExtras
   except CatchableError:
     discard
   persistPrefsSoon(fields)
@@ -2120,6 +2170,8 @@ proc computeRestoreSize(): tuple[w, h: int] =
 proc bindAll(w: Webview) =
   discard w.bind("render", jsRender)
   discard w.bind("imageData", jsImageData)
+  discard w.bind("highlighterScript", jsHighlighterScript)
+  discard w.bind("mermaidScript", jsMermaidScript)
   discard w.bind("applyEdit", jsApplyEdit)
   discard w.bind("searchFind", jsSearchFind)
   discard w.bind("searchReplace", jsSearchReplace)
@@ -2363,6 +2415,22 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
   # land in the right spot even though the pictures load after the text does.
   let placeA = getTempDir() / "zmarkdown-selftest-place-a.md"
   let placeB = getTempDir() / "zmarkdown-selftest-place-b.md"
+  # A long document with tall diagrams above the place the test leaves it at:
+  # going back to it after its drawings are forgotten has to land in the right
+  # spot even though they are drawn after the text is on screen.
+  let diagPath = getTempDir() / "zmarkdown-selftest-diagrams.md"
+  block:
+    var d = "# Diagrams\n\n[to B](zmarkdown-selftest-place-b.md)\n\n"
+    for k in 1 .. 3:
+      d.add("```mermaid\nflowchart TD\n")
+      for i in 1 .. 10:
+        d.add("  n" & $k & "_" & $i & "[Step " & $i & "] --> n" & $k & "_" & $(i + 1) & "[Step " &
+              $(i + 1) & "]\n")
+      d.add("```\n\n")
+    for i in 1 .. 120:
+      d.add("Paragraph " & $i & " after the diagrams, long enough to be a line of its own.\n\n")
+    try: writeFile(diagPath, d)
+    except CatchableError: discard
   # Where a new document is saved to, for refreshing one that is in no visit.
   let placeNew = getTempDir() / "zmarkdown-selftest-place-new.md"
   try: removeFile(placeNew)
@@ -2870,6 +2938,156 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           failures.add("opening files in their own views moved the hand-picked view to " &
             $saved.view)
       # Tab types a tab rather than leaving the editor.
+      # Coloured code and diagrams (see the "extras" step in the driver).
+      let ex = r{"extras"}
+      if ex == nil or ex.kind != JObject or ex{"error"}.getStr().len > 0:
+        failures.add("code colouring / diagram self-test did not report" &
+          (if ex != nil and ex{"error"}.getStr().len > 0:
+             ": " & ex{"error"}.getStr() else: ""))
+      else:
+        let pySrc = "def greet(name):\n    x = 1\n    return \"hi <\" + name  # done\n"
+        if ex{"libraryAtStart"}.getBool() or ex{"libraryAfterCode"}.getBool():
+          failures.add("the diagram library was in the page before any diagram needed it")
+        if ex{"pySpans"}.getInt() < 3:
+          failures.add("a ```python block was not coloured (" & $ex{"pySpans"}.getInt() &
+            " highlight spans)")
+        if ex{"pyText"}.getStr() != pySrc:
+          failures.add("colouring changed a code block's text (got '" & ex{"pyText"}.getStr() & "')")
+        if ex{"plainChildren"}.getInt() != 0 or
+           ex{"plainText"}.getStr() != "plain <b>text</b> x = 1\n":
+          failures.add("a block with no language was not left plain (got '" &
+            ex{"plainText"}.getStr() & "', " & $ex{"plainChildren"}.getInt() & " elements)")
+        let pyHtml = ex{"pyCopyHtml"}.getStr()
+        if not pyHtml.contains("<pre") or pyHtml.contains("<span") or pyHtml.contains("hljs") or
+           not pyHtml.contains("hi &lt;"):
+          failures.add("copying a coloured block did not give back the plain block (got '" &
+            pyHtml & "')")
+        if ex{"pyCopyText"}.getStr() != pySrc:
+          failures.add("copying a coloured block did not give its exact text (got '" &
+            ex{"pyCopyText"}.getStr() & "')")
+        if ex{"findTotal"}.getInt() != 2:
+          failures.add("find did not see 'x = 1' in both blocks (total " &
+            $ex{"findTotal"}.getInt() & ")")
+        if ex{"findPyMarks"}.getInt() < 2 or ex{"findPyText"}.getStr() != "x = 1":
+          failures.add("find did not mark a match spanning colour tokens (" &
+            $ex{"findPyMarks"}.getInt() & " marks, '" & ex{"findPyText"}.getStr() & "')")
+        if not ex{"libraryAfterDiagram"}.getBool():
+          failures.add("the diagram library was not loaded for a mermaid block")
+        if not ex{"diagramSvg"}.getBool():
+          failures.add("a ```mermaid block was not drawn as an <svg>")
+        if not ex{"sourceHidden"}.getBool():
+          failures.add("a drawn diagram's source block was left on show")
+        if ex{"diagramLink"}.getStr() != "https://example.com/zm":
+          failures.add("a link in a diagram has no plain href for the link handling (got '" &
+            ex{"diagramLink"}.getStr() & "')")
+        if ex{"diagramTabStops"}.getInt() != 0:
+          failures.add($ex{"diagramTabStops"}.getInt() & " element(s) in a diagram are Tab stops")
+        let dgHtml = ex{"dgCopyHtml"}.getStr()
+        if dgHtml.contains("<svg") or not dgHtml.contains("<pre") or
+           not dgHtml.contains("<code>flowchart LR\n  A[Alpha] --&gt; B[Beta]"):
+          failures.add("copying a diagram did not give its mermaid source block (got '" &
+            dgHtml & "')")
+        if not ex{"dgCopyText"}.getStr().contains("A[Alpha] --> B[Beta]"):
+          failures.add("copying a diagram as text did not give its source (got '" &
+            ex{"dgCopyText"}.getStr() & "')")
+        if ex{"findInDiagram"}.getInt() != 0:
+          failures.add("find matched text inside a drawn diagram or its hidden source")
+        if ex{"findAroundDiagram"}.getInt() != 1:
+          failures.add("find lost the text around a diagram (total " &
+            $ex{"findAroundDiagram"}.getInt() & ")")
+        if not ex{"typingRendered"}.getBool():
+          failures.add("the preview did not catch up with an edit inside a diagram")
+        elif not ex{"typingKeptOld"}.getBool():
+          failures.add("typing in a diagram took its drawing down before the new one was ready")
+        if not ex{"typingDrewNew"}.getBool():
+          failures.add("an edited diagram was not redrawn after a pause in typing")
+        if not ex{"wideFloor"}.getBool():
+          failures.add("a wide diagram was shrunk past its floor, or not at all (" &
+            ex{"diagramSizes"}.getStr() & ")")
+        if not ex{"wideScrolls"}.getBool():
+          failures.add("a diagram too wide for the pane does not scroll sideways (" &
+            ex{"diagramSizes"}.getStr() & ")")
+        if not ex{"smallOwnSize"}.getBool():
+          failures.add("a small diagram did not keep its own size (" &
+            ex{"diagramSizes"}.getStr() & ")")
+        if not ex{"badNote"}.getStr().startsWith("This diagram could not be drawn: "):
+          failures.add("an invalid diagram had no error note (got '" & ex{"badNote"}.getStr() & "')")
+        if not ex{"badSource"}.getStr().contains("B -->> ]"):
+          failures.add("an invalid diagram did not show its source (got '" &
+            ex{"badSource"}.getStr() & "')")
+        if ex{"badDrawings"}.getInt() != 0:
+          failures.add("an invalid diagram put a drawing in the preview")
+        if ex{"onSpans"}.getInt() == 0 or ex{"onDrawn"}.getInt() != 1:
+          failures.add("the settings test did not start coloured and drawn")
+        if ex{"hlOffSpans"}.getInt() != 0 or ex{"hlOffText"}.getStr() != "x = 1\n":
+          failures.add("switching colouring off did not put the plain block back")
+        if ex{"hlOffDrawn"}.getInt() != 1:
+          failures.add("switching colouring off took the diagram away")
+        if ex{"dgOffDrawings"}.getInt() != 0 or ex{"dgOffShown"}.getInt() != 2:
+          failures.add("switching diagrams off did not put the mermaid source back (" &
+            $ex{"dgOffDrawings"}.getInt() & " drawings, " & $ex{"dgOffShown"}.getInt() &
+            " blocks on show)")
+        if ex{"offRenderSpans"}.getInt() != 0 or ex{"offRenderDrawings"}.getInt() != 0:
+          failures.add("a render with both settings off still coloured or drew")
+        if ex{"backOnSpans"}.getInt() == 0 or ex{"backOnDrawn"}.getInt() != 1:
+          failures.add("switching both settings back on did not colour and draw again")
+        # GitHub's number colour, light (#005cc5) and dark (#79c0ff).
+        if ex{"lightNumber"}.getStr() != "rgb(0, 92, 197)":
+          failures.add("code on a light background did not get the light colours (got '" &
+            ex{"lightNumber"}.getStr() & "')")
+        if not ex{"darkClass"}.getBool() or ex{"darkNumber"}.getStr() != "rgb(121, 192, 255)":
+          failures.add("code on a dark background did not get the dark colours (got '" &
+            ex{"darkNumber"}.getStr() & "')")
+        if not ex{"darkRedrawn"}.getBool():
+          failures.add("a diagram was not drawn again in the dark theme on a dark background")
+        if not ex{"lightAgain"}.getBool():
+          failures.add("going back to a light background did not bring the light theme back")
+        if ex{"placeDrawn"}.getInt() != 3:
+          failures.add("the long diagram document drew " & $ex{"placeDrawn"}.getInt() &
+            " diagrams instead of 3")
+        if ex{"placeFirst"}.getFloat() < ex{"placeSet"}.getFloat() - 2.0:
+          logLine("self-test: diagrams: back first landed at " & $ex{"placeFirst"}.getFloat() &
+            " of " & $ex{"placeSet"}.getFloat() & ", still to be drawn")
+        else:
+          logLine("self-test: note: the diagram document's place was reachable before " &
+            "its drawings arrived, so their re-apply was not exercised")
+        if abs(ex{"placeBack"}.getFloat() - ex{"placeSet"}.getFloat()) > 2.0:
+          failures.add("Back did not put the place back once the diagrams were drawn (at " &
+            $ex{"placeBack"}.getFloat() & ", wanted " & $ex{"placeSet"}.getFloat() & ")")
+      # Readable text on a picked background (see the "tone" step in the driver).
+      let tn = r{"tone"}
+      if tn == nil or tn.kind != JObject or tn{"error"}.getStr().len > 0:
+        failures.add("readable-colours self-test did not report" &
+          (if tn != nil and tn{"error"}.getStr().len > 0:
+             ": " & tn{"error"}.getStr() else: ""))
+      else:
+        if tn{"contentInk"}.getStr().len > 0:
+          failures.add("the readable-colours self-test ran with a picked text colour (" &
+            tn{"contentInk"}.getStr() & ")")
+        if tn{"desktopDark"}.getBool():
+          logLine("self-test: note: the desktop already asks for dark, so the dark " &
+            "background was not checked against a light desktop")
+        if tn{"darkRules"}.getInt() == 0:
+          failures.add("the readable-colours self-test found no dark-preference rules to apply")
+        for (key, want, what) in [("dark", "dark", "a dark background on a light desktop"),
+                                  ("light", "light", "a light background on a dark desktop")]:
+          let m = tn{key}
+          if m == nil or m.kind != JObject:
+            failures.add("readable-colours self-test did not measure " & what)
+            continue
+          if m{"tone"}.getStr() != want:
+            failures.add(what & " was taken as " & m{"tone"}.getStr() & " instead of " & want)
+          var line = ""
+          for part in ["heading", "body", "link", "quote", "find", "editor"]:
+            let c = m{part}.getFloat()
+            line.add(" " & part & "=" & $c)
+            if c < 4.5:
+              failures.add("on " & what & " the " & part & " text has a contrast of only " &
+                $c & " (needs 4.5)")
+          logLine("self-test: contrast on " & what & ":" & line)
+        if tn{"toneAfter"}.getStr() != "light":
+          failures.add("going back to the default background left the tone at '" &
+            tn{"toneAfter"}.getStr() & "'")
       let tb = r{"tab"}
       if tb == nil or tb.kind != JObject or tb{"error"}.getStr().len > 0:
         failures.add("tab self-test did not report" &
@@ -3661,10 +3879,265 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
           ind.savedPref = kept.pref;
           ind.savedWidth = kept.width;
         } catch (e) { ind.error = String(e); }
-        await window.selfTestReport({ html: html, view: view, editBold: ed.text, undoText: undoText, dropText: dropText, dropUri: dropUri, dropFile: dropFile, staleOk: staleOk, find: fr, img: img, startup: startup, paths: paths, disk: disk, nav: nav, place: place, race: race, middle: middle, hint: hint, recent: recent, views: views, tab: tab, indent: ind });
+        // Coloured code and diagrams. A block that names its language is
+        // coloured and still copies as exactly its text; one that names none
+        // stays plain; a mermaid block is drawn, by a library that was not in
+        // the page until a diagram needed it; an invalid one shows its source
+        // under a note; typing in a diagram keeps the old drawing up until the
+        // new one is ready; and switching either setting off puts the plain
+        // blocks back, on the document on show and on the next render alike.
+        var ex = {};
+        try {
+          window.__zm.findClose();
+          window.__zm.setView("preview");
+          var rdEx = document.getElementById("reading");
+          function copyEx(node, contents) {
+            var r = document.createRange();
+            if (contents) r.selectNodeContents(node); else r.selectNode(node);
+            var sl = window.getSelection();
+            sl.removeAllRanges();
+            sl.addRange(r);
+            var dt = new DataTransfer();
+            document.dispatchEvent(new ClipboardEvent("copy",
+              { clipboardData: dt, bubbles: true, cancelable: true }));
+            sl.removeAllRanges();
+            return { html: dt.getData("text/html"), text: dt.getData("text/plain") };
+          }
+          function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+          ex.libraryAtStart = window.__zm.diagramLibraryLoaded();
+          var pySrc = "def greet(name):\n    x = 1\n    return \"hi <\" + name  # done\n";
+          await window.__zm.setEditor("```python\n" + pySrc + "```\n\n```\nplain <b>text</b> x = 1\n```\n");
+          await window.__zm.previewSettled();
+          var codesEx = rdEx.querySelectorAll("pre > code");
+          ex.pySpans = codesEx[0] ? codesEx[0].querySelectorAll("span[class^='hljs-']").length : -1;
+          ex.pyText = codesEx[0] ? codesEx[0].textContent : "";
+          ex.plainChildren = codesEx[1] ? codesEx[1].children.length : -1;
+          ex.plainText = codesEx[1] ? codesEx[1].textContent : "";
+          var pyCopy = copyEx(codesEx[0], true);
+          ex.pyCopyHtml = pyCopy.html;
+          ex.pyCopyText = pyCopy.text;
+          // Find across the colouring: "x = 1" is three tokens in Python.
+          await window.__zm.findOpen(false);
+          var stEx = await window.__zm.findQuery("x = 1", false, false);
+          ex.findTotal = stEx.total;
+          var marksEx = Array.from(codesEx[0].querySelectorAll("mark.zm-hit"));
+          ex.findPyMarks = marksEx.length;
+          ex.findPyText = marksEx.map(function (m) { return m.textContent; }).join("");
+          window.__zm.findClose();
+          ex.libraryAfterCode = window.__zm.diagramLibraryLoaded();
+          // A diagram, with a link in it.
+          await window.__zm.setEditor("Before\n\n```mermaid\nflowchart LR\n  A[Alpha] --> B[Beta]\n" +
+            "  click A \"https://example.com/zm\"\n```\n\nAfter\n");
+          await window.__zm.previewSettled();
+          ex.libraryAfterDiagram = window.__zm.diagramLibraryLoaded();
+          var dgEx = rdEx.querySelector(".zm-diagram");
+          ex.diagramSvg = !!(dgEx && dgEx.querySelector("svg"));
+          ex.sourceHidden = !!rdEx.querySelector("pre[data-zm-drawn]");
+          var linkEx = dgEx ? dgEx.querySelector("a[href]") : null;
+          ex.diagramLink = linkEx ? linkEx.getAttribute("href") : "";
+          ex.diagramTabStops = dgEx ? Array.from(dgEx.querySelectorAll("*"))
+            .filter(function (el) { return el.tabIndex >= 0; }).length : -1;
+          if (dgEx) {
+            var dgCopy = copyEx(dgEx, false);
+            ex.dgCopyHtml = dgCopy.html;
+            ex.dgCopyText = dgCopy.text;
+          }
+          await window.__zm.findOpen(false);
+          ex.findInDiagram = (await window.__zm.findQuery("Alpha", false, false)).total;
+          ex.findAroundDiagram = (await window.__zm.findQuery("After", false, false)).total;
+          window.__zm.findClose();
+          // Typing inside it: once the preview has caught up with the edit,
+          // the old drawing is still up while the new one waits for a pause.
+          var edEx = document.getElementById("editor");
+          edEx.value = "Before\n\n```mermaid\nflowchart LR\n  A[Gamma] --> B[Beta]\n```\n\nAfter\n";
+          edEx.dispatchEvent(new Event("input", { bubbles: true }));
+          for (var k = 0; k < 100 && window.__zm.getRenderedHtml().indexOf("Gamma") < 0; k++) await wait(10);
+          var midEx = rdEx.querySelector(".zm-diagram svg");
+          ex.typingRendered = window.__zm.getRenderedHtml().indexOf("Gamma") >= 0;
+          ex.typingKeptOld = !!midEx && midEx.textContent.indexOf("Alpha") >= 0;
+          await wait(700);
+          await window.__zm.previewSettled();
+          var finEx = rdEx.querySelector(".zm-diagram svg");
+          ex.typingDrewNew = !!finEx && finEx.textContent.indexOf("Gamma") >= 0;
+          // A diagram far wider than the pane shrinks only so far (see
+          // DIAGRAM_MIN_SCALE in app.js) and then scrolls sideways; a small one
+          // keeps its own size.
+          var wideSrc = "flowchart LR\n";
+          for (var wi = 0; wi < 24; wi++) wideSrc += "  N" + wi + "[Step number " + wi + "] --> N" + (wi + 1) + "\n";
+          await window.__zm.setEditor("```mermaid\n" + wideSrc + "```\n\n```mermaid\nflowchart LR\n  A[Alpha] --> B[Beta]\n```\n");
+          await window.__zm.previewSettled();
+          for (var k = 0; k < 200 && rdEx.querySelectorAll(".zm-diagram svg").length < 2; k++) await wait(10);
+          var sizesEx = Array.from(rdEx.querySelectorAll(".zm-diagram")).map(function (d) {
+            var s = d.querySelector("svg");
+            return s ? { shown: s.getBoundingClientRect().width, own: s.viewBox.baseVal.width,
+                         pane: d.clientWidth, scroll: d.scrollWidth } : null;
+          });
+          ex.diagramSizes = JSON.stringify(sizesEx);
+          var wideEx = sizesEx[0], smallEx = sizesEx[1];
+          ex.wideFloor = !!wideEx && wideEx.own > wideEx.pane / 0.7 &&
+            wideEx.shown >= wideEx.own * 0.7 - 1 && wideEx.shown < wideEx.own;
+          ex.wideScrolls = !!wideEx && wideEx.scroll > wideEx.pane;
+          ex.smallOwnSize = !!smallEx && smallEx.own < smallEx.pane &&
+            Math.abs(smallEx.shown - smallEx.own) <= 1;
+          // Invalid source: the source as code, under a short note.
+          await window.__zm.setEditor("```mermaid\nflowchart LR\n  A --> \n  B -->> ]\n```\n");
+          await window.__zm.previewSettled();
+          var badEx = rdEx.querySelector("pre[data-zm-error]");
+          ex.badNote = badEx ? badEx.getAttribute("data-zm-error") : "";
+          ex.badSource = badEx ? badEx.textContent : "";
+          ex.badDrawings = rdEx.querySelectorAll(".zm-diagram, svg").length;
+          // Each setting off, then a fresh render with both off, then back on.
+          await window.__zm.setEditor("```python\nx = 1\n```\n\n```mermaid\nflowchart LR\n  P --> Q\n```\n");
+          await window.__zm.previewSettled();
+          // A dark background: the code takes the dark colours and the diagram
+          // is drawn again in the dark theme; and back.
+          var bgEx = document.getElementById("set-bg");
+          var numEx = rdEx.querySelector("code[data-zm-hl] .hljs-number");
+          ex.lightNumber = numEx ? getComputedStyle(numEx).color : "";
+          var svgLightEx = rdEx.querySelector(".zm-diagram svg");
+          bgEx.value = "#101010";
+          bgEx.dispatchEvent(new Event("input", { bubbles: true }));
+          await window.__zm.previewSettled();
+          ex.darkClass = document.documentElement.dataset.tone === "dark";
+          ex.darkNumber = numEx ? getComputedStyle(numEx).color : "";
+          var dgDarkEx = rdEx.querySelector(".zm-diagram");
+          ex.darkRedrawn = !!dgDarkEx && dgDarkEx.querySelector("svg") !== svgLightEx &&
+            String(dgDarkEx.zmKey).indexOf("dark") === 0;
+          bgEx.value = "#edebe4";
+          bgEx.dispatchEvent(new Event("input", { bubbles: true }));
+          await window.__zm.previewSettled();
+          ex.lightAgain = document.documentElement.dataset.tone === "light" &&
+            String((rdEx.querySelector(".zm-diagram") || {}).zmKey).indexOf("light") === 0;
+          var setHlEx = document.getElementById("set-highlight");
+          var setDgEx = document.getElementById("set-diagrams");
+          ex.onSpans = rdEx.querySelectorAll("code[data-zm-hl] span").length;
+          ex.onDrawn = rdEx.querySelectorAll(".zm-diagram svg").length;
+          setHlEx.click();
+          await window.__zm.previewSettled();
+          ex.hlOffSpans = rdEx.querySelectorAll("pre code span").length;
+          ex.hlOffText = rdEx.querySelector("pre code").textContent;
+          ex.hlOffDrawn = rdEx.querySelectorAll(".zm-diagram svg").length;
+          setDgEx.click();
+          await window.__zm.previewSettled();
+          ex.dgOffDrawings = rdEx.querySelectorAll(".zm-diagram").length;
+          ex.dgOffShown = Array.from(rdEx.querySelectorAll("pre")).filter(function (p) {
+            return p.offsetHeight > 0; }).length;
+          await window.__zm.setEditor("```python\ny = 2\n```\n\n```mermaid\nflowchart LR\n  R --> S\n```\n");
+          await window.__zm.previewSettled();
+          ex.offRenderSpans = rdEx.querySelectorAll("pre code span").length;
+          ex.offRenderDrawings = rdEx.querySelectorAll(".zm-diagram").length;
+          setHlEx.click();
+          setDgEx.click();
+          await window.__zm.previewSettled();
+          ex.backOnSpans = rdEx.querySelectorAll("code[data-zm-hl] span").length;
+          ex.backOnDrawn = rdEx.querySelectorAll(".zm-diagram svg").length;
+          // Back to a document whose diagrams have to be drawn again: the place
+          // is put back once they are, as it is once pictures arrive.
+          var dpEx = await window.openPath(false, "", window.__zmDiagPath);
+          if (dpEx && dpEx.opened) await window.__zm.loadOpened(dpEx);
+          await window.__zm.previewSettled();
+          ex.placeDrawn = rdEx.querySelectorAll(".zm-diagram svg").length;
+          ex.placeTarget = Math.max(0, window.__zm.place().previewMax - 120);
+          ex.placeSet = window.__zm.scrollPreview(ex.placeTarget);
+          await window.__zm.clickLink(0);
+          window.__zm.forgetDrawings();
+          window.__zm.holdDiagrams();
+          await window.__zm.navGo(false);
+          ex.placeFirst = window.__zm.place().previewScroll;   // drawings held back
+          await new Promise(function (r) { setTimeout(r, 150); });
+          window.__zm.releaseDiagrams();
+          ex.placeBack = await window.__zm.previewSettled();
+        } catch (e) { ex.error = String(e); }
+        // Readable text on any background: a dark one picked in Settings on a
+        // light desktop, and a light one on a dark desktop. The WCAG contrast
+        // ratio of each kind of text against what it actually sits on.
+        var tn = {};
+        try {
+          var rgbOf = function (c) {
+            var m = /rgba?\(([^)]*)\)/.exec(c || "");
+            return m ? m[1].split(/[\s,\/]+/).filter(Boolean).map(parseFloat) : null;
+          };
+          var lumOf = function (v) {
+            var lin = function (c) {
+              c /= 255;
+              return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+            };
+            return 0.2126 * lin(v[0]) + 0.7152 * lin(v[1]) + 0.0722 * lin(v[2]);
+          };
+          var behind = function (el) {
+            for (; el instanceof Element; el = el.parentElement) {
+              var v = rgbOf(getComputedStyle(el).backgroundColor);
+              if (v && v.length >= 3 && !(v.length > 3 && v[3] === 0)) return v;
+            }
+            return [255, 255, 255];
+          };
+          var ratio = function (el) {
+            if (!el) return 0;
+            var a = lumOf(rgbOf(getComputedStyle(el).color)), b = lumOf(behind(el));
+            return Math.round((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) * 100) / 100;
+          };
+          var rdTn = document.getElementById("reading");
+          var measure = function () {
+            return {
+              tone: document.documentElement.dataset.tone || "",
+              heading: ratio(rdTn.querySelector("h2")),
+              body: ratio(rdTn.querySelector("p")),
+              link: ratio(rdTn.querySelector("a[href]")),
+              quote: ratio(rdTn.querySelector("blockquote p")),
+              find: ratio(document.getElementById("find-input")),
+              editor: ratio(document.getElementById("editor"))
+            };
+          };
+          tn.contentInk = getComputedStyle(document.documentElement)
+            .getPropertyValue("--content-ink").trim();
+          tn.desktopDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          // Both panes on show: WebKit does not always bring the colours of a
+          // hidden one up to date until it is shown again.
+          var viewTn = window.__zm.getView();
+          window.__zm.setView("split");
+          await window.__zm.setEditor("# Readable\n\n## Stations\n\nBody text with " +
+            "[a link](https://example.com/zm).\n\n> A quoted line.\n");
+          await window.__zm.previewSettled();
+          await window.__zm.findOpen(false);
+          await window.__zm.findQuery("text", false, false);
+          var bgTn = document.getElementById("set-bg");
+          bgTn.value = "#1e2026";
+          bgTn.dispatchEvent(new Event("input", { bubbles: true }));
+          await window.__zm.previewSettled();
+          tn.dark = measure();
+          // The desktop asking for dark: the stylesheet's own dark-preference
+          // rules, applied as if the media query matched.
+          var darkCss = [];
+          Array.from(document.styleSheets).forEach(function (sh) {
+            var rules = [];
+            try { rules = Array.from(sh.cssRules); } catch (e) {}
+            rules.forEach(function (r) {
+              if (r.media && /prefers-color-scheme:\s*dark/.test(r.media.mediaText)) {
+                Array.from(r.cssRules).forEach(function (ir) { darkCss.push(ir.cssText); });
+              }
+            });
+          });
+          tn.darkRules = darkCss.length;
+          var stTn = document.createElement("style");
+          stTn.textContent = darkCss.join("\n");
+          document.head.appendChild(stTn);
+          tn.desktopInk = getComputedStyle(document.documentElement).getPropertyValue("--ink").trim();
+          bgTn.value = "#f6f3ea";
+          bgTn.dispatchEvent(new Event("input", { bubbles: true }));
+          await window.__zm.previewSettled();
+          tn.light = measure();
+          stTn.remove();
+          window.__zm.findClose();
+          bgTn.value = "#edebe4";
+          bgTn.dispatchEvent(new Event("input", { bubbles: true }));
+          await window.__zm.previewSettled();
+          tn.toneAfter = document.documentElement.dataset.tone || "";
+          window.__zm.setView(viewTn);
+        } catch (e) { tn.error = String(e); }
+        await window.selfTestReport({ html: html, view: view, editBold: ed.text, undoText: undoText, dropText: dropText, dropUri: dropUri, dropFile: dropFile, staleOk: staleOk, find: fr, img: img, startup: startup, paths: paths, disk: disk, nav: nav, place: place, race: race, middle: middle, hint: hint, recent: recent, views: views, tab: tab, indent: ind, extras: ex, tone: tn });
       } catch (err) {
         try { window.logMsg('driver error: ' + err); } catch (x) {}
-        await window.selfTestReport({ html: '', view: '', editBold: '', undoText: '', dropText: '', dropUri: '', dropFile: '', staleOk: false, find: { error: 'driver aborted' }, img: { error: 'driver aborted' }, startup: { error: 'driver aborted' }, paths: { error: 'driver aborted' }, disk: { error: 'driver aborted' }, nav: { error: 'driver aborted' }, place: { error: 'driver aborted' }, race: { error: 'driver aborted' }, middle: { error: 'driver aborted' }, hint: { error: 'driver aborted' }, recent: { error: 'driver aborted' }, views: { error: 'driver aborted' }, tab: { error: 'driver aborted' }, indent: { error: 'driver aborted' } });
+        await window.selfTestReport({ html: '', view: '', editBold: '', undoText: '', dropText: '', dropUri: '', dropFile: '', staleOk: false, find: { error: 'driver aborted' }, img: { error: 'driver aborted' }, startup: { error: 'driver aborted' }, paths: { error: 'driver aborted' }, disk: { error: 'driver aborted' }, nav: { error: 'driver aborted' }, place: { error: 'driver aborted' }, race: { error: 'driver aborted' }, middle: { error: 'driver aborted' }, hint: { error: 'driver aborted' }, recent: { error: 'driver aborted' }, views: { error: 'driver aborted' }, tab: { error: 'driver aborted' }, indent: { error: 'driver aborted' }, extras: { error: 'driver aborted' }, tone: { error: 'driver aborted' } });
       }
     });
   })();
@@ -3675,6 +4148,7 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
                  "window.__zmLinkB = " & $(%linkB) & ";" &
                  "window.__zmPlaceA = " & $(%placeA) & ";" &
                  "window.__zmPlaceNew = " & $(%placeNew) & ";" &
+                 "window.__zmDiagPath = " & $(%diagPath) & ";" &
                  "window.__zmViewPath = " & $(%viewPath) & ";" &
                  "window.__zmEmptyPath = " & $(%emptyPath) & ";"
   discard w.init(dropInit.cstring)
@@ -3695,7 +4169,7 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
     failures.add("timed out waiting for UI report")
 
   for leftover in [imgPath, newPath, dropPath, linkA, linkB, placeA, placeB,
-                   placeNew, app.statePath]:
+                   placeNew, diagPath, app.statePath]:
     try: removeFile(leftover)
     except CatchableError: discard
 

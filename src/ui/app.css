@@ -31,6 +31,7 @@
    * one you are on. Both are translucent so the text keeps its own color. */
   --find-hit: rgba(196, 132, 18, 0.30);
   --find-current: rgba(16, 114, 107, 0.42);
+  --danger: #b3261e;        /* "no matches", a render error */
 
   --serif: "Source Serif 4", Georgia, "Times New Roman", serif;
   --mono: "IBM Plex Mono", "SFMono-Regular", Menlo, Consolas, monospace;
@@ -58,7 +59,52 @@
     --sel: rgba(63, 184, 173, 0.24);
     --find-hit: rgba(226, 172, 58, 0.28);
     --find-current: rgba(63, 184, 173, 0.42);
+    --danger: #ff7b72;
   }
+}
+
+/* The background can also be picked in Settings, as anything at all, so the
+ * desktop's light or dark preference says nothing about what the text in the
+ * panes sits on. Everything painted with --paper - the two panes, the menus,
+ * the find and replace boxes, the boxes in Settings - therefore takes the
+ * palette that suits the paper itself: app.js works out whether the paper is
+ * light or dark and marks the page data-tone="light" or "dark" (refreshTone).
+ * The toolbar and the find bar keep the desktop's palette, as their own
+ * background does. When the paper agrees with the desktop, as it does unless
+ * one is picked, these repeat the values above and change nothing. Keep each
+ * in step with its palette above. --paper itself is never set here: it is what
+ * the tone is worked out from. */
+:root[data-tone="light"] :is(#editor-pane, #divider, #preview-pane, #autoscroll-marker,
+    .menu, .find-field, #settings-dialog select, #settings-dialog input:not([type="checkbox"])) {
+  color-scheme: light;
+  --ink: #1A1D24;
+  --ink-soft: #565B66;
+  --rule: #DCDAD1;
+  --accent: #10726B;
+  --accent-soft: rgba(16, 114, 107, 0.10);
+  --panel: #E4E2D9;
+  --panel-ink: #2C3038;
+  --shadow: rgba(20, 23, 30, 0.08);
+  --sel: rgba(16, 114, 107, 0.18);
+  --find-hit: rgba(196, 132, 18, 0.30);
+  --find-current: rgba(16, 114, 107, 0.42);
+  --danger: #b3261e;
+}
+:root[data-tone="dark"] :is(#editor-pane, #divider, #preview-pane, #autoscroll-marker,
+    .menu, .find-field, #settings-dialog select, #settings-dialog input:not([type="checkbox"])) {
+  color-scheme: dark;
+  --ink: #E7E9E4;
+  --ink-soft: #9AA0A8;
+  --rule: #2A2E36;
+  --accent: #3FB8AD;
+  --accent-soft: rgba(63, 184, 173, 0.14);
+  --panel: #1D2026;
+  --panel-ink: #C9CDD3;
+  --shadow: rgba(0, 0, 0, 0.35);
+  --sel: rgba(63, 184, 173, 0.24);
+  --find-hit: rgba(226, 172, 58, 0.28);
+  --find-current: rgba(63, 184, 173, 0.42);
+  --danger: #ff7b72;
 }
 
 * { box-sizing: border-box; }
@@ -378,8 +424,8 @@ button.icon svg { width: 16px; height: 16px; display: block; }
 }
 
 /* A query with no matches: the field says so rather than looking merely empty. */
-.find-field.none input { border-color: #b3261e; }
-.find-field.none .find-count { color: #b3261e; }
+.find-field.none input { border-color: var(--danger); }
+.find-field.none .find-count { color: var(--danger); }
 
 /* The option toggles reuse the segmented-control look of the view modes. */
 button.toggle[aria-pressed="true"] { background: var(--accent); color: #fff; }
@@ -688,7 +734,7 @@ body.autoscrolling { user-select: none; -webkit-user-select: none; }
   font-family: var(--serif);
   line-height: 1.22;
   font-weight: 700;
-  color: var(--ink);
+  color: var(--content-ink, var(--ink));
   margin: 2.2em 0 0.6em;
   letter-spacing: -0.01em;
 }
@@ -752,6 +798,95 @@ body.autoscrolling { user-select: none; -webkit-user-select: none; }
   padding: 0;
   font-size: 0.85rem;
   color: var(--panel-ink);
+}
+
+
+/* Code coloured by language: GitHub's colours, from highlight.js's own github and
+ * github-dark themes (BSD 3-Clause, vendored under src/vendor/highlightjs). Only
+ * the token colours are taken; the panel, its ink and its font stay this page's,
+ * so a coloured block sits in the document exactly as a plain one does. Which
+ * set is used follows the paper's tone, like the palette at the top. */
+[data-tone="light"] .reading .hljs-doctag, [data-tone="light"] .reading .hljs-keyword,
+[data-tone="light"] .reading .hljs-meta .hljs-keyword, [data-tone="light"] .reading .hljs-template-tag,
+[data-tone="light"] .reading .hljs-template-variable, [data-tone="light"] .reading .hljs-type,
+[data-tone="light"] .reading .hljs-variable.language_ { color: #d73a49; }
+[data-tone="light"] .reading .hljs-title, [data-tone="light"] .reading .hljs-title.class_,
+[data-tone="light"] .reading .hljs-title.class_.inherited__,
+[data-tone="light"] .reading .hljs-title.function_ { color: #6f42c1; }
+[data-tone="light"] .reading .hljs-attr, [data-tone="light"] .reading .hljs-attribute,
+[data-tone="light"] .reading .hljs-literal, [data-tone="light"] .reading .hljs-meta,
+[data-tone="light"] .reading .hljs-number, [data-tone="light"] .reading .hljs-operator,
+[data-tone="light"] .reading .hljs-selector-attr, [data-tone="light"] .reading .hljs-selector-class,
+[data-tone="light"] .reading .hljs-selector-id, [data-tone="light"] .reading .hljs-variable { color: #005cc5; }
+[data-tone="light"] .reading .hljs-meta .hljs-string, [data-tone="light"] .reading .hljs-regexp,
+[data-tone="light"] .reading .hljs-string { color: #032f62; }
+[data-tone="light"] .reading .hljs-built_in, [data-tone="light"] .reading .hljs-symbol { color: #e36209; }
+/* GitHub's older comment grey (#6a737d) is made for white; on this beige panel
+   it falls short of a 4.5:1 contrast. Its current muted grey clears it. */
+[data-tone="light"] .reading .hljs-code, [data-tone="light"] .reading .hljs-comment,
+[data-tone="light"] .reading .hljs-formula { color: #57606a; }
+[data-tone="light"] .reading .hljs-name, [data-tone="light"] .reading .hljs-quote,
+[data-tone="light"] .reading .hljs-selector-pseudo, [data-tone="light"] .reading .hljs-selector-tag { color: #22863a; }
+[data-tone="light"] .reading .hljs-subst { color: inherit; }
+[data-tone="light"] .reading .hljs-section { color: #005cc5; font-weight: 700; }
+[data-tone="light"] .reading .hljs-bullet { color: #735c0f; }
+[data-tone="light"] .reading .hljs-addition { color: #22863a; background-color: #f0fff4; }
+[data-tone="light"] .reading .hljs-deletion { color: #b31d28; background-color: #ffeef0; }
+
+[data-tone="dark"] .reading .hljs-doctag, [data-tone="dark"] .reading .hljs-keyword,
+[data-tone="dark"] .reading .hljs-meta .hljs-keyword, [data-tone="dark"] .reading .hljs-template-tag,
+[data-tone="dark"] .reading .hljs-template-variable, [data-tone="dark"] .reading .hljs-type,
+[data-tone="dark"] .reading .hljs-variable.language_ { color: #ff7b72; }
+[data-tone="dark"] .reading .hljs-title, [data-tone="dark"] .reading .hljs-title.class_,
+[data-tone="dark"] .reading .hljs-title.class_.inherited__,
+[data-tone="dark"] .reading .hljs-title.function_ { color: #d2a8ff; }
+[data-tone="dark"] .reading .hljs-attr, [data-tone="dark"] .reading .hljs-attribute,
+[data-tone="dark"] .reading .hljs-literal, [data-tone="dark"] .reading .hljs-meta,
+[data-tone="dark"] .reading .hljs-number, [data-tone="dark"] .reading .hljs-operator,
+[data-tone="dark"] .reading .hljs-selector-attr, [data-tone="dark"] .reading .hljs-selector-class,
+[data-tone="dark"] .reading .hljs-selector-id, [data-tone="dark"] .reading .hljs-variable { color: #79c0ff; }
+[data-tone="dark"] .reading .hljs-meta .hljs-string, [data-tone="dark"] .reading .hljs-regexp,
+[data-tone="dark"] .reading .hljs-string { color: #a5d6ff; }
+[data-tone="dark"] .reading .hljs-built_in, [data-tone="dark"] .reading .hljs-symbol { color: #ffa657; }
+[data-tone="dark"] .reading .hljs-code, [data-tone="dark"] .reading .hljs-comment,
+[data-tone="dark"] .reading .hljs-formula { color: #8b949e; }
+[data-tone="dark"] .reading .hljs-name, [data-tone="dark"] .reading .hljs-quote,
+[data-tone="dark"] .reading .hljs-selector-pseudo, [data-tone="dark"] .reading .hljs-selector-tag { color: #7ee787; }
+[data-tone="dark"] .reading .hljs-subst { color: inherit; }
+[data-tone="dark"] .reading .hljs-section { color: #1f6feb; font-weight: 700; }
+[data-tone="dark"] .reading .hljs-bullet { color: #f2cc60; }
+[data-tone="dark"] .reading .hljs-addition { color: #aff5b4; background-color: #033a16; }
+[data-tone="dark"] .reading .hljs-deletion { color: #ffdcd7; background-color: #67060c; }
+
+.reading .hljs-emphasis { font-style: italic; }
+.reading .hljs-strong { font-weight: 700; }
+
+/* A drawn diagram. A wide one is scaled down to fit the pane (the drawing keeps
+ * its proportions), but only so far: app.js gives each drawing a min-width (see
+ * DIAGRAM_MIN_SCALE), and past that it keeps its size and scrolls sideways
+ * rather than shrinking into a thumbnail with labels too small to read. A small
+ * one keeps its own size rather than being blown up. The source block it was
+ * drawn from stays in the document right after it, out of sight, so switching
+ * diagrams off - or the drawing failing next time - simply shows it again. */
+.reading .zm-diagram { margin: 1.3em 0; text-align: center; line-height: normal; overflow-x: auto; }
+.reading .zm-diagram svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+.reading pre[data-zm-drawn] { display: none; }
+
+/* A diagram that could not be drawn is shown as its source, under a short note
+ * saying why, as GitHub does. The note is drawn by the stylesheet from an
+ * attribute rather than being part of the document, so it cannot be selected,
+ * copied, or matched by find: the block is still exactly the document's code. */
+.reading pre[data-zm-error]::before {
+  content: attr(data-zm-error);
+  display: block;
+  white-space: normal;
+  font-family: var(--sans);
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--ink-soft);
+  border-left: 3px solid #cf222e;
+  padding: 0.1rem 0 0.1rem 0.6rem;
+  margin-bottom: 0.8rem;
 }
 
 /* Lists with accent markers. */
@@ -830,7 +965,7 @@ body.autoscrolling { user-select: none; -webkit-user-select: none; }
 
 .render-error {
   font-family: var(--sans);
-  color: #b3261e;
+  color: var(--danger);
   background: rgba(179, 38, 30, 0.08);
   border: 1px solid rgba(179, 38, 30, 0.3);
   border-radius: 6px;

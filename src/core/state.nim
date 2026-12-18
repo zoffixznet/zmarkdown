@@ -38,6 +38,10 @@ type
     tabWidth*: int        ## settings: how many spaces one level of indentation
                           ## is, and how wide a tab is drawn
     recentEnabled*: bool  ## settings: whether opened files are remembered at all
+    highlightCode*: bool  ## settings: whether code blocks that name a language
+                          ## are coloured by it in the preview
+    drawDiagrams*: bool   ## settings: whether ```mermaid blocks are drawn as
+                          ## diagrams in the preview rather than shown as code
     recentFiles*: seq[RecentFile] ## recently opened files, newest first: an
                           ## absolute path each, with the view it was last read in
 
@@ -67,6 +71,8 @@ func defaultState*(): UiState =
     indentPref: DefaultIndentPref,
     tabWidth: DefaultTabWidth,
     recentEnabled: true,
+    highlightCode: true,
+    drawDiagrams: true,
     recentFiles: @[],
   )
 
@@ -154,6 +160,8 @@ func toJson*(s: UiState): JsonNode =
     "indentPref": $s.indentPref,
     "tabWidth": s.tabWidth,
     "recentEnabled": s.recentEnabled,
+    "highlightCode": s.highlightCode,
+    "drawDiagrams": s.drawDiagrams,
     "recentFiles": recent,
   }
 
@@ -186,6 +194,14 @@ func parseState*(node: JsonNode): UiState =
     result.tabWidth = node["tabWidth"].getInt()
   if node.hasKey("recentEnabled") and node["recentEnabled"].kind == JBool:
     result.recentEnabled = node["recentEnabled"].getBool()
+  # Both arrived in a later version than the file may have been written by. A
+  # state file without them keeps the defaults - on - rather than reading their
+  # absence as "off", so nobody who upgrades finds the features already switched
+  # off for them.
+  if node.hasKey("highlightCode") and node["highlightCode"].kind == JBool:
+    result.highlightCode = node["highlightCode"].getBool()
+  if node.hasKey("drawDiagrams") and node["drawDiagrams"].kind == JBool:
+    result.drawDiagrams = node["drawDiagrams"].getBool()
   if node.hasKey("recentFiles") and node["recentFiles"].kind == JArray:
     # Anything in there that is not a path, or an object with one, is dropped
     # rather than allowed to poison the list.

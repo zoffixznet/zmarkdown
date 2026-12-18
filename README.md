@@ -15,7 +15,8 @@ divider you can drag all the way to either edge.
 
 ![ZMarkdown in split view](screenshots/split.png)
 
-Preview only: the rendered reading view.
+Preview only: the rendered reading view, with code colored by its language and a Mermaid
+diagram drawn in place.
 
 ![ZMarkdown preview](screenshots/preview.png)
 
@@ -24,7 +25,7 @@ Text only: a plain markdown editor.
 ![ZMarkdown editor](screenshots/editor.png)
 
 The File menu, with the files you opened most recently listed by name and their full path
-on hover.
+on hover; older ones are under **More recent files**.
 
 ![The ZMarkdown File menu](screenshots/menu.png)
 
@@ -93,7 +94,8 @@ for your password. If they are all already present, it does not ask for sudo at 
 
 It then installs the Nim toolchain per-user via choosenim (no sudo), but only if no Nim is
 present: an existing Nim is never upgraded or reinstalled. The Nim libraries the app uses
-(webview, nim-markdown, tinyfiledialogs) and the PCRE regex library are all vendored in the
+(webview, nim-markdown, tinyfiledialogs), the JavaScript libraries the preview uses
+(highlight.js, Mermaid) and the PCRE regex library are all vendored in the
 repository under `src/vendor/`, so nimble is not used and nothing is fetched from a package
 registry at build time.
 
@@ -212,7 +214,10 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
 
   In **Preview**, where the raw text is not on screen, find searches the rendered
   reading text instead and highlights it there; replace is unavailable in that view
-  (Ctrl+H switches to Split so there is something to edit).
+  (Ctrl+H switches to Split so there is something to edit). Colored code is searched like
+  any other text, including a match that runs across several colors. A drawn diagram is
+  a picture, so its labels are not searched there; switch to Split or Text to find text
+  in a diagram's source.
 - **Undo / redo** with the toolbar buttons or **Ctrl+Z** and **Ctrl+Y** (**Ctrl+Shift+Z**
   also redoes). History is bounded by memory (about 100 MB), not by a step count: only when
   that is exceeded are the oldest edits dropped.
@@ -253,6 +258,8 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
   a heading, a list is a list, a code block is a code block, with none of the fonts and
   colours of the preview attached. Pasted into a mail or chat editor, it comes out in that
   editor's own style. The plain text goes along with it for anything that only takes text.
+  Colored code copies as the plain code block it is in the document, and a diagram copies
+  as its Mermaid source.
 - **Tab skips the links in the preview.** Links in the rendered pane are for clicking, so
   Tab and Shift+Tab pass over them and move between the app's own controls instead. A Tab
   that slips out on the way to Alt+Tab no longer jumps the page to the next link and loses
@@ -286,6 +293,29 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
   An image that cannot be shown — no such file, or one too large to display (over 16 MB) —
   becomes a dashed placeholder that says which it was when you hover it, so a wrong path is
   visible rather than silent.
+- **Colored code.** A fenced code block that names its language — ` ```python `,
+  ` ```js `, ` ```bash ` and so on — is colored in the rendered pane the way GitHub colors
+  it. Around fifty languages are recognized, by their usual names and short forms: the
+  common ones (C, C++, C#, CSS, Go, HTML and XML, Java, JavaScript, JSON, Kotlin, Lua, PHP,
+  Python, R, Ruby, Rust, shell, SQL, Swift, TypeScript, YAML and more) plus CMake, Dart,
+  Dockerfile, batch files, Elixir, Haskell, LaTeX, nginx, Nim, PowerShell, Protocol Buffers
+  and Scala. As on GitHub, a block with no language, an unrecognized one, or ` ```text `
+  stays plain; nothing is guessed. The colors follow the background: on a light page they
+  are GitHub's light colors, on a dark one (your system's dark mode, or a dark background
+  chosen in Settings) its dark colors, and the code panels turn dark with the page.
+- **Mermaid diagrams.** A ` ```mermaid ` block is drawn as the diagram it describes —
+  flowcharts, sequence diagrams, class and state diagrams, Gantt charts, pie charts and the
+  rest of what [Mermaid](https://mermaid.js.org/) draws — the way GitHub shows them. A
+  diagram wider than the pane is scaled down to fit it, but never so far that its labels
+  get too small to read: past that point it scrolls sideways, as a wide code block does.
+  While you edit a diagram the previous drawing stays up, and the new one replaces it once
+  you pause typing. A block that cannot be drawn shows its source as an ordinary code
+  block, under a short note saying what is wrong with it. Links in a diagram
+  (`click A "https://..."`) behave like any other link in the document. Diagrams use
+  Mermaid's light or dark theme to match the background, like the code colors. The diagram
+  support is built into the app, so it works offline; it is only loaded the first time a
+  document with a diagram is shown, so opening documents without diagrams is not slowed
+  down by it.
 - **Opening from the command line.** `zmarkdown notes.md` opens that file. Several paths open
   several windows: `zmarkdown one.md two.md three.md` puts each file in a window of its own,
   all started together. A path that does not exist yet is not an error: the editor starts
@@ -319,7 +349,13 @@ binary needs no PCRE package, no `libpcre.so.3`, and no `pcre64.dll` anywhere.
   is in; the text can also be selected with the mouse and copied directly.
 - **Settings.** File > Settings sets the font, font color, and background color, applied to
   both panes, what the Tab key inserts and how wide a level of indentation is, and whether
-  recently opened files are remembered. Your choices persist between runs.
+  recently opened files are remembered. **Color code by its language** and **Draw Mermaid
+  diagrams** switch the colored code and the diagrams in the rendered pane; both are on
+  unless you turn them off, and turning one off shows the plain code blocks straight away.
+  Your choices persist between runs. Any background stays readable: a dark one picked on a
+  light desktop, or a light one on a dark desktop, switches the text, links, rules and code
+  in both panes, and the menus and text boxes drawn on that background, to colors that suit
+  it. A font color you picked is kept as it is.
 - **An empty document in Preview.** A blank preview pane looks exactly like a blank editor,
   and typing into it goes nowhere. When the open document is empty and Preview is all that
   is showing, a watermark says so; clicking it switches to Text. An empty file opens in Text
@@ -345,14 +381,14 @@ The app remembers a little state between runs, stored as JSON:
 - Windows: `%APPDATA%\ZMarkdown\state.json`
 
 It restores the window size and whether the window was maximized (the size is clamped to
-your current screen and never below a usable minimum), the view mode, the divider
-position, your File > Settings choices (fonts and colors, what Tab inserts and how wide a
-level is), the list of recently opened files with the view each was last read in, and the
-cached graphics verdict described under "Using it". It does
-not reopen your previous file: every launch starts with a fresh, empty document. The app
-follows your system light or dark preference automatically. If the state file is missing
-or unreadable, the app starts with sensible defaults; if the config directory cannot be
-written, it simply skips saving state.
+your current screen and never below a usable minimum), the view mode, the divider position,
+your File > Settings choices (fonts and colors, what Tab inserts and how wide a level is,
+whether code is colored and diagrams drawn), the list of recently opened files with the
+view each was last read in, and the cached graphics verdict described under "Using it". It
+does not reopen your previous file: every launch starts with a fresh, empty document. The
+app follows your system light or dark preference automatically. If the state file is
+missing or unreadable, the app starts with sensible defaults; if the config directory
+cannot be written, it simply skips saving state.
 
 Preferences are written the moment you change them rather than only at exit, and each write
 is merged onto what is already in the file. So the view a file opens in is the one you last
@@ -388,6 +424,9 @@ everything else opens in the view you last picked by hand.
   still exact but only the first ten thousand are highlighted and reachable with Enter.
 - The app renders your own local document and intentionally lets raw HTML in the markdown
   pass through (this is how the underline shortcut works). It does not sanitize HTML.
+- Code coloring and diagrams appear in the rendered pane only; the raw editor stays plain
+  text. A code block longer than about 200,000 characters is left uncolored, so typing in
+  it stays quick. Find in the rendered pane does not search inside drawn diagrams.
 - Images appear in the rendered pane only; the raw editor stays plain text. A local file is
   shown only if it is a recognized image format and under 16 MB; anything else becomes a
   placeholder. A document that references `http://` or `https://` images causes network
@@ -606,6 +645,163 @@ MIT License
 
 Copyright (c) 2018 Juan Carlos
 
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### highlight.js (JavaScript library, vendored under `src/vendor/highlightjs/`)
+
+Colors the code blocks in the rendered pane. Version 11.13.0, the project's prebuilt
+"common" bundle plus a few extra language grammars, from
+[highlightjs/highlight.js](https://github.com/highlightjs/highlight.js); the code colors are
+those of its `github` and `github-dark` themes. `src/vendor/highlightjs/SOURCE.txt` lists
+exactly which files are used.
+
+```
+BSD 3-Clause License
+
+Copyright (c) 2006, Ivan Sagalaev.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the copyright holder nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Mermaid (JavaScript library, vendored under `src/vendor/mermaid/`)
+
+Draws the diagrams in the rendered pane. Version 13.0.0, its self-contained
+`dist/mermaid.min.js` build, from [mermaid-js/mermaid](https://github.com/mermaid-js/mermaid);
+see `src/vendor/mermaid/SOURCE.txt`.
+
+```
+The MIT License (MIT)
+
+Copyright (c) 2014 - 2026 Knut Sveidqvist
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Third-party code inside Mermaid
+
+Mermaid's bundle carries code re-implemented or ported from the projects below, under the
+licenses that follow. Mermaid's own notice for them, with the details of what each part
+is, is `src/vendor/mermaid/THIRD_PARTY_NOTICES`.
+
+- d3-sankey 0.12.3 — Copyright 2015, Mike Bostock (BSD 3-Clause)
+- d3-array 2.12.1 — Copyright 2010-2020 Mike Bostock (BSD 3-Clause)
+- d3-shape 1.3.7 — Copyright 2010-2015 Mike Bostock (BSD 3-Clause)
+- fmin 0.0.4 — Copyright 2016, Ben Frederickson (BSD 3-Clause)
+- d3-hierarchy 3.1.2 — Copyright 2010-2021 Mike Bostock (ISC)
+- d3-format 3.1.2 — Copyright 2010-2026 Mike Bostock (ISC)
+- venn.js 2.0.0 — Copyright (c) 2013 Ben Frederickson, Copyright (c) 2021 Samuel Gratzl (MIT)
+- ZenUML Core — Copyright (c) 2022 Peng Xiao (MIT)
+
+The BSD 3-Clause License, as it applies to each of the BSD-licensed projects above with
+that project's copyright line:
+
+```
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the author nor the names of contributors may be used to
+  endorse or promote products derived from this software without specific prior
+  written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+The ISC License, as it applies to each of the ISC-licensed projects above with that
+project's copyright line:
+
+```
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+```
+
+The MIT License, as it applies to each of the MIT-licensed projects above with that
+project's copyright lines:
+
+```
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights

@@ -9,9 +9,15 @@
  * Bound by Nim (see src/zmarkdown.nim):
  *   render(src)            -> HTML fragment string
  *   imageData(token)       -> {uri, error} for one local image in the preview
+ *   highlighterScript()    -> the code highlighter's source text, asked for once,
+ *                             the first time a render has a block naming a language
+ *   mermaidScript()        -> the diagram library's source text, asked for once,
+ *                             the first time a document has a ```mermaid block
  *   applyEdit(kind, text, selStart, selEnd) -> {text, selStart, selEnd}
  *   loadInitialState()     -> {width,height,view,splitRatio}  (view/ratio used here)
  *   persistState(view, ratio)   (fire and forget)
+ *   saveSettings(font, bg, fg, indentPref, tabWidth, highlightCode, drawDiagrams)
+ *                          (fire and forget; the last two may be left off)
  *   menuOpen(dirty, text)  -> {action, ...} for open flow
  *   menuSave(text) / menuSaveAs(text) -> {saved, title}
  *   openLink(dirty, text, href) -> {kind, text, title, view, canBack, canForward, entry}
@@ -96,7 +102,11 @@
   // skipped render happens when the pane next becomes visible.
   let previewStale = false;
 
-  async function doRender() {
+  // `typing`: this render is the document catching up with a keystroke, which
+  // lets a diagram being edited wait for a pause before it is redrawn.
+  // `newDocument`: what is on screen belongs to a different document, so none
+  // of its drawings may stand in for this one's while they are drawn.
+  async function doRender(typing, newDocument) {
     // Snapshot the source: edits made while the render round-trip is in
     // flight must keep their staleness rather than be marked rendered.
     const source = editor.value;
@@ -105,10 +115,27 @@
       // Skip the DOM rebuild when the output is unchanged (e.g. edits inside
       // a construct that renders the same).
       if (html !== lastRenderedHtml) {
+        // The drawings on screen now, so the ones whose source has not changed
+        // can be moved into the new preview as they are rather than drawn again.
+        const drawings = currentDrawings();
+        // The highlighter is fetched the first time it has something to do.
+        // Once the window is up, the render waits for it, so the code appears
+        // coloured rather than plain for a moment and then repainted. While the
+        // window is still starting it does not: the document goes up plain and
+        // is coloured the moment the highlighter arrives, so opening a file
+        // full of code is no slower than opening one without.
+        if (highlightCode && !window.hljs && COLOURABLE.test(html)) {
+          if (bootFinished) await loadHighlighter();
+          else loadHighlighter().then((ok) => { if (ok) refreshPreviewExtras(true); });
+        }
         reading.innerHTML = html;
+        highlightCodeBlocks();
+        const drawn = syncDiagrams(drawings, !!typing, !newDocument);
         keepOutOfTabOrder(reading);
         lastRenderedHtml = html;
-        hydration = hydrateImages();
+        // Diagrams count as part of the preview arriving, as pictures do: both
+        // change how tall it is after it first appears.
+        hydration = Promise.all([hydrateImages(), drawn]);
         // The rebuild threw away any search marks; put them back.
         if (find.open && find.target === "preview") refreshFind({ keepIndex: true });
       }
@@ -139,6 +166,460 @@
     for (const el of root.querySelectorAll(PREVIEW_FOCUSABLE)) el.tabIndex = -1;
   }
 
+  /* ---- Coloured code and diagrams in the preview ------------------------ */
+  // Two of GitHub's habits, applied to every freshly built preview. A fenced code
+  // block that names its language is coloured by it (highlight.js), and a
+  // ```mermaid block is drawn as the diagram it describes (Mermaid). Neither
+  // library is in the page at startup: each is compiled into the binary and
+  // fetched from Nim the first time a document needs it, so a document without
+  // code or diagrams opens exactly as fast as it would without either feature
+  // (see loadHighlighter and loadMermaid). A block with no language,
+  // or one nobody recognizes, is left exactly as it was - GitHub does not guess
+  // at a language, and neither does this. Both can be switched off in Settings,
+  // which puts the plain blocks straight back.
+
+  let highlightCode = true;
+  let drawDiagrams = true;
+
+  // The language a fenced block names: the renderer writes ```python as
+  // <code class="language-python">.
+  function codeLanguage(code) {
+    for (const c of code.classList) {
+      if (c.startsWith("language-")) return c.slice(9).toLowerCase();
+    }
+    return "";
+  }
+
+  // Each source block that could be coloured or drawn: what the renderer wrote
+  // for a fence. A <code> that already has elements inside came from raw HTML in
+  // the document, with markup of its own that colouring would throw away.
+  function fencedBlocks() {
+    const out = [];
+    for (const code of reading.querySelectorAll("pre > code[class*='language-']")) {
+      if (!code.firstElementChild) out.push(code);
+    }
+    return out;
+  }
+
+  /* -- Light or dark -- */
+  // Which set of colours the code and the diagrams use. It is worked out from
+  // the colour actually behind the preview, because that can be anything: the
+  // desktop's light or dark palette, or any background picked in Settings. The
+  // page is marked data-tone="light" or "dark" and the stylesheet does the rest:
+  // the text, links, rules and code panels in both panes, the menus and the text
+  // boxes all take the palette that suits the paper, and so do the code colours.
+  // The diagrams have to be drawn again in the other theme.
+  let previewTone = "";
+
+  function backgroundTone() {
+    for (let el = preview; el instanceof Element; el = el.parentElement) {
+      const m = /rgba?\(([^)]*)\)/.exec(getComputedStyle(el).backgroundColor || "");
+      if (!m) continue;
+      const v = m[1].split(/[\s,\/]+/).filter(Boolean).map(parseFloat);
+      // A see-through background is not the one being read on: look behind it.
+      if (v.length < 3 || (v.length > 3 && v[3] === 0)) continue;
+      const lin = (c) => {
+        c /= 255;
+        return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+      };
+      const lum = 0.2126 * lin(v[0]) + 0.7152 * lin(v[1]) + 0.0722 * lin(v[2]);
+      // 0.179 is the luminance on which black and white have equal contrast:
+      // darker than that, light colours read better on it, and vice versa.
+      return lum < 0.179 ? "dark" : "light";
+    }
+    return "light";
+  }
+
+  // Called whenever the background may have changed: a colour picked in
+  // Settings, Reset, the desktop switching between light and dark.
+  function refreshTone() {
+    const tone = backgroundTone();
+    if (tone === previewTone) return;
+    const first = previewTone === "";
+    previewTone = tone;
+    document.documentElement.dataset.tone = tone;
+    if (!first) refreshPreviewExtras(false);
+  }
+  try {
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", refreshTone);
+  } catch (e) {}
+
+  /* -- Colouring code -- */
+  // The preview is rebuilt on every keystroke, and colouring a long block is
+  // the expensive part, so what highlight.js made of each (language, text) is
+  // kept: typing in one block colours that block again and merely re-uses the
+  // rest. Bounded by size, like the picture cache, so a document of many small
+  // blocks stays entirely cached while a few enormous ones cannot fill memory.
+  const HL_CACHE_MAX_CHARS = 8 * 1024 * 1024;
+  // A block bigger than this stays plain: colouring it would make every
+  // keystroke typed into it noticeably slow, for something that big is mostly
+  // scrolled past rather than read.
+  const HL_MAX_BLOCK_CHARS = 200 * 1024;
+  const PLAIN_LANGUAGES = new Set(["text", "plaintext", "plain", "txt"]);
+  const hlCache = new Map();   // language + "\0" + text -> highlighted HTML
+  let hlCacheChars = 0;
+
+  // Whether a render has a block worth fetching the highlighter for: one that
+  // names a language other than the ones that stay plain anyway.
+  const COLOURABLE = /<code class="language-(?!(?:mermaid|text|plaintext|plain|txt)")/i;
+  let highlighterLoad = null;
+
+  // Small next to the diagram library (about 170 KB), but still most of what
+  // the page would otherwise parse at startup, for documents that may have no
+  // code in them at all. A failure leaves code plain, which is how it looked
+  // before anyway; it is not retried.
+  function loadHighlighter() {
+    if (!highlighterLoad) {
+      highlighterLoad = (async () => {
+        await booted;   // see doRender: never part of the window starting up
+        try {
+          const source = await window.highlighterScript();
+          const el = document.createElement("script");
+          el.textContent = source;
+          document.head.appendChild(el);
+        } catch (e) { log("code highlighter failed to load: " + e); }
+        return !!window.hljs;
+      })();
+    }
+    return highlighterLoad;
+  }
+
+  function highlightedHtml(lang, text) {
+    const key = lang + "\u0000" + text;
+    const hit = hlCache.get(key);
+    if (hit !== undefined) {
+      hlCache.delete(key);   // touch it, so eviction takes the longest unused
+      hlCache.set(key, hit);
+      return hit;
+    }
+    let html;
+    try {
+      html = window.hljs.highlight(text, { language: lang, ignoreIllegals: true }).value;
+    } catch (e) {
+      log("highlighting " + lang + " failed: " + e);
+      return null;
+    }
+    hlCache.set(key, html);
+    hlCacheChars += key.length + html.length;
+    while (hlCacheChars > HL_CACHE_MAX_CHARS && hlCache.size > 1) {
+      const oldest = hlCache.keys().next().value;
+      hlCacheChars -= oldest.length + hlCache.get(oldest).length;
+      hlCache.delete(oldest);
+    }
+    return html;
+  }
+
+  // Colour every block in the preview that names a language highlight.js
+  // knows. Only ever adds spans around the text, never changes it, so find,
+  // copying and everything else that reads the text sees exactly what was there.
+  function highlightCodeBlocks() {
+    if (!highlightCode || !window.hljs) return;
+    for (const code of fencedBlocks()) {
+      const lang = codeLanguage(code);
+      if (!lang || PLAIN_LANGUAGES.has(lang) || !window.hljs.getLanguage(lang)) continue;
+      const text = code.textContent;
+      if (text.length > HL_MAX_BLOCK_CHARS) continue;
+      const html = highlightedHtml(lang, text);
+      if (html === null) continue;
+      code.innerHTML = html;
+      code.setAttribute("data-zm-hl", "");
+    }
+  }
+
+  function unhighlightCodeBlocks() {
+    for (const code of reading.querySelectorAll("code[data-zm-hl]")) {
+      code.textContent = code.textContent;
+      code.removeAttribute("data-zm-hl");
+    }
+  }
+
+  /* -- Drawing diagrams -- */
+  // A drawing goes in just before the block it was drawn from, and the block
+  // stays where it is, hidden (pre[data-zm-drawn]). Turning diagrams off, or the
+  // source turning invalid, then only has to show it again; and the drawing
+  // carries its source (data-zm-diagram) for the copy handler. A drawing knows
+  // its block (zmFor), what it was drawn from (zmKey: theme and source), and its
+  // place among the document's diagrams (zmIndex).
+  //
+  // Drawing is asynchronous and takes a moment, so nothing on screen waits on
+  // it, and whatever was drawn before stays up until its replacement is ready:
+  // a rebuild moves every unchanged drawing into the new preview untouched, and
+  // a diagram being edited keeps showing its previous drawing meanwhile. While
+  // typing inside a diagram, the redraw waits for a short pause rather than
+  // chasing every keystroke, most of which leave it half-written and invalid.
+  const DIAGRAM_TYPING_DELAY_MS = 400;
+  // A drawing wider than the pane is scaled down to fit, but never below this
+  // share of its own size: a diagram's labels start out at 14-16px, and much
+  // under 10px they stop being readable. Past that it scrolls sideways.
+  const DIAGRAM_MIN_SCALE = 0.7;
+  const SVG_CACHE_MAX_CHARS = 16 * 1024 * 1024;
+  const XLINK_NS = "http://www.w3.org/1999/xlink";
+  const svgCache = new Map();   // theme + "\0" + source -> {svg} or {error}
+  let svgCacheChars = 0;
+  let mermaidLoad = null;       // a promise of the library, once it has been asked for
+  let diagramSeq = 0;           // makes every drawing's ids unique on the page
+  let diagramPass = 0;          // the latest claim on the source blocks; see syncDiagrams
+  let diagramWait = null;       // {timer, resolve}: a pass waiting out the typing delay
+  let diagramQueue = Promise.resolve();
+  // Self-test only, and always null in use: while set, drawing waits on it, so
+  // the test can look at a preview whose diagrams are not drawn yet.
+  let diagramHold = null;
+  let bootDone = null;
+  let bootFinished = false;
+  const booted = new Promise((resolve) => { bootDone = resolve; });
+
+  // The library is about 2.6 MB of script, more than the rest of the page put
+  // together, and most documents never draw a diagram; so it is not in the page
+  // but compiled into the binary, and fetched and run the first time a document
+  // has a mermaid block - once per window, never again. Not before the window
+  // has finished starting up either: a document that opens with a diagram
+  // should show its text first and parse the library after.
+  function loadMermaid() {
+    if (!mermaidLoad) {
+      mermaidLoad = (async () => {
+        await booted;
+        const t0 = Date.now();
+        const source = await window.mermaidScript();
+        const el = document.createElement("script");
+        el.textContent = source;
+        document.head.appendChild(el);
+        const m = window.mermaid;
+        if (!m || typeof m.render !== "function") {
+          throw new Error("the diagram library did not start");
+        }
+        // Straight away, in the same breath as running it: the library's own
+        // start-up would otherwise go looking for class="mermaid" elements to
+        // draw by itself a moment later, and raw HTML in a document can have
+        // those. Strict is the library's default; it is spelled out so it stays
+        // that way. It keeps a diagram's labels from carrying markup that runs
+        // anything, and its links to ordinary web and mail addresses.
+        m.initialize({ startOnLoad: false, securityLevel: "strict" });
+        log("diagram library loaded in " + (Date.now() - t0) + " ms");
+        return m;
+      })();
+    }
+    return mermaidLoad;
+  }
+
+  function cachedDrawing(key) {
+    const hit = svgCache.get(key);
+    if (hit) { svgCache.delete(key); svgCache.set(key, hit); }
+    return hit;
+  }
+
+  function rememberDrawing(key, entry) {
+    const old = svgCache.get(key);
+    if (old) svgCacheChars -= old.size;
+    entry.size = key.length + (entry.svg || entry.error || "").length;
+    svgCache.set(key, entry);
+    svgCacheChars += entry.size;
+    while (svgCacheChars > SVG_CACHE_MAX_CHARS && svgCache.size > 1) {
+      const oldest = svgCache.keys().next().value;
+      svgCacheChars -= svgCache.get(oldest).size;
+      svgCache.delete(oldest);
+    }
+  }
+
+  // A short, plain reason, like the one line GitHub shows over a diagram it
+  // could not draw - not the library's own full-size error picture.
+  function diagramError(e) {
+    const lines = String((e && e.message) || e || "").split("\n")
+      .map((l) => l.trim()).filter(Boolean);
+    let why = (lines[0] || "the diagram library gave no reason").replace(/:$/, "");
+    if (why.length > 160) why = why.slice(0, 157) + "...";
+    return "This diagram could not be drawn: " + why;
+  }
+
+  async function drawDiagram(m, source, tone) {
+    const id = "zm-diagram-" + (++diagramSeq);
+    try {
+      const res = await m.render(id, source, {
+        config: { theme: tone === "dark" ? "dark" : "default", securityLevel: "strict" },
+      });
+      if (res && typeof res.svg === "string" && res.svg) return { svg: res.svg };
+      return { error: diagramError("nothing was drawn") };
+    } catch (e) {
+      return { error: diagramError(e) };
+    }
+  }
+
+  function makeDrawing(svg, source, key) {
+    const el = document.createElement("div");
+    el.className = "zm-diagram";
+    el.setAttribute("data-zm-diagram", source);
+    el.innerHTML = svg;
+    el.zmKey = key;
+    // A link in a diagram is an SVG link, which may only carry an xlink:href.
+    // Give each a plain href too: that is what the preview's link handling
+    // looks for, so a click on one is caught and followed like any other link
+    // in the document, rather than left to navigate the whole app away.
+    for (const a of el.querySelectorAll("a")) {
+      const href = a.getAttribute("href") || a.getAttributeNS(XLINK_NS, "href");
+      if (href && !a.hasAttribute("href")) a.setAttribute("href", href);
+    }
+    keepOutOfTabOrder(el);
+    // How far a wide drawing may shrink to fit the pane (see app.css): no
+    // further than its viewBox width, its own size, times DIAGRAM_MIN_SCALE.
+    const root = el.querySelector(":scope > svg");
+    const box = root && root.viewBox && root.viewBox.baseVal;
+    if (box && box.width > 0) {
+      root.style.minWidth = Math.round(box.width * DIAGRAM_MIN_SCALE) + "px";
+    }
+    return el;
+  }
+
+  // Put `el` up as the drawing for the source block `pre`.
+  function showDrawing(pre, el, index) {
+    if (pre.previousElementSibling !== el) pre.before(el);
+    el.zmFor = pre;
+    el.zmIndex = index;
+    pre.setAttribute("data-zm-drawn", "");
+    pre.removeAttribute("data-zm-error");
+  }
+
+  // Show what drawing `pre` came to: a new drawing, or its source with the
+  // reason it could not be drawn.
+  function placeDrawing(b, entry) {
+    const prev = b.pre.previousElementSibling;
+    const mine = prev && prev.zmFor === b.pre ? prev : null;
+    if (entry.svg) {
+      if (mine && mine.zmKey === b.key) return;
+      if (mine) mine.remove();
+      showDrawing(b.pre, makeDrawing(entry.svg, b.src, b.key), b.index);
+    } else {
+      if (mine) mine.remove();
+      b.pre.removeAttribute("data-zm-drawn");
+      b.pre.setAttribute("data-zm-error", entry.error);
+    }
+  }
+
+  // The drawings now in the preview (and not some element of the same name
+  // that raw HTML in the document brought along).
+  function currentDrawings() {
+    return Array.from(reading.querySelectorAll(".zm-diagram")).filter((el) => el.zmFor);
+  }
+
+  // Take the drawings out of the preview, leaving the plain source blocks, so
+  // they can be gone through again from scratch; returns them for re-use.
+  function takeDrawings() {
+    const old = currentDrawings();
+    for (const el of old) el.remove();
+    for (const pre of reading.querySelectorAll("pre[data-zm-drawn], pre[data-zm-error]")) {
+      pre.removeAttribute("data-zm-drawn");
+      pre.removeAttribute("data-zm-error");
+    }
+    return old;
+  }
+
+  // Give every mermaid block in the preview its drawing. `old` is what was on
+  // screen before: a drawing of the very same source in the same theme is put
+  // back as it is; otherwise one already made is used from the cache; and only
+  // what is left is actually drawn, with the previous drawing in that place
+  // standing in for it until then - but only within the same document, so a
+  // newly opened one never shows another file's diagram, even for a moment,
+  // and a copy made meanwhile cannot pick up that file's source. Each pass
+  // claims the blocks it covers, so an older pass still drawing in the
+  // background cannot put its out-of-date results over them. Resolves once
+  // every drawing of this pass is up.
+  function syncDiagrams(old, typing, standIns) {
+    const pass = ++diagramPass;
+    // A pass still waiting out the typing delay was for a preview that has
+    // just been replaced; it has nothing left to do.
+    if (diagramWait) {
+      clearTimeout(diagramWait.timer);
+      diagramWait.resolve();
+      diagramWait = null;
+    }
+    if (!drawDiagrams) return Promise.resolve();
+    const blocks = [];
+    for (const code of fencedBlocks()) {
+      if (codeLanguage(code) !== "mermaid") continue;
+      const pre = code.parentNode;
+      const src = code.textContent;
+      pre.zmPass = pass;
+      blocks.push({ pre: pre, src: src, tone: previewTone, key: previewTone + "\u0000" + src,
+                    pass: pass, index: blocks.length });
+    }
+    if (!blocks.length) return Promise.resolve();
+    const used = new Set();
+    const pending = [];
+    for (const b of blocks) {
+      const same = old.find((el) => el.zmKey === b.key && !used.has(el));
+      if (same) { used.add(same); showDrawing(b.pre, same, b.index); continue; }
+      const hit = cachedDrawing(b.key);
+      if (hit) { placeDrawing(b, hit); continue; }
+      pending.push(b);
+    }
+    if (!pending.length) return Promise.resolve();
+    if (standIns) {
+      for (const b of pending) {
+        const standIn = old.find((el) => el.zmIndex === b.index && !used.has(el));
+        if (standIn) { used.add(standIn); showDrawing(b.pre, standIn, b.index); }
+      }
+    }
+    return new Promise((resolve) => {
+      const go = () => {
+        if (diagramWait && diagramWait.resolve === resolve) diagramWait = null;
+        diagramQueue = diagramQueue
+          .then(() => drawPending(pending))
+          .catch((e) => log("drawing diagrams failed: " + e))
+          .then(resolve);
+      };
+      if (typing) diagramWait = { timer: setTimeout(go, DIAGRAM_TYPING_DELAY_MS), resolve: resolve };
+      else go();
+    });
+  }
+
+  async function drawPending(items) {
+    const live = (b) => drawDiagrams && b.pre.isConnected && b.pre.zmPass === b.pass;
+    if (diagramHold) await diagramHold.promise;
+    if (!items.some(live)) return;
+    let m = null;
+    let unavailable = "";
+    try { m = await loadMermaid(); }
+    catch (e) {
+      log("diagram library failed to load: " + e);
+      unavailable = diagramError(e);
+    }
+    let placed = false;
+    for (const b of items) {
+      if (!live(b)) continue;
+      let entry = cachedDrawing(b.key);
+      if (!entry) {
+        if (!m) entry = { error: unavailable };
+        else {
+          entry = await drawDiagram(m, b.src, b.tone);
+          rememberDrawing(b.key, entry);
+        }
+      }
+      if (!live(b)) continue;
+      placeDrawing(b, entry);
+      placed = true;
+    }
+    if (placed) {
+      // The preview has changed height: a place being put back after Back or
+      // Forward is applied again (see settlePreview).
+      reading.dispatchEvent(new Event("zm-diagram"));
+      // A block that was showing its source is a picture now (or the other way
+      // round), which changes the text find searches.
+      if (find.open && find.target === "preview") refreshFind({ keepIndex: true });
+    }
+  }
+
+  // Go over the preview on screen again after a setting changed under it:
+  // either switch, or the tone (`code` false: the code colours follow the tone
+  // by themselves, so only the diagrams need doing).
+  function refreshPreviewExtras(code) {
+    if (lastRenderedHtml === null) return;   // a render error is on show, not a document
+    // Find's marks sit inside the text being re-done; they go back on below.
+    clearPreviewHighlights();
+    if (code) { unhighlightCodeBlocks(); highlightCodeBlocks(); }
+    const drawn = syncDiagrams(takeDrawings(), false);
+    keepOutOfTabOrder(reading);
+    hydration = Promise.all([hydration, drawn]);
+    if (find.open && find.target === "preview") refreshFind({ keepIndex: true });
+  }
+
   function scheduleRender() {
     // Every path that changes the document ends up here (typing, undo, replace,
     // a formatting shortcut), which makes this the one place the "this file is
@@ -148,7 +629,7 @@
     // Nobody is looking at the preview in Text view: skip the whole render
     // pipeline (markdown -> bridge -> DOM) and catch up on the view switch.
     if (currentView === "text") { previewStale = true; return; }
-    renderTimer = setTimeout(doRender, 120);
+    renderTimer = setTimeout(() => doRender(true), 120);
   }
 
   function escapeHtml(s) {
@@ -575,6 +1056,22 @@
     }
     const box = document.createElement("div");
     box.appendChild(fragment);
+    // Coloured code goes back to the plain text it was coloured from: the
+    // colours are this page's reading aid, not part of the document.
+    for (const code of box.querySelectorAll("[data-zm-hl]")) code.textContent = code.textContent;
+    // A diagram, or any part of one, copies as the code block it was drawn
+    // from - the document's own markup - and the hidden copy of that block
+    // kept beside the drawing is dropped so it does not come along twice.
+    let drew = false;
+    for (const d of box.querySelectorAll(".zm-diagram[data-zm-diagram]")) {
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = d.getAttribute("data-zm-diagram");
+      pre.appendChild(code);
+      d.replaceWith(pre);
+      drew = true;
+    }
+    for (const pre of box.querySelectorAll("pre[data-zm-drawn]")) pre.remove();
     for (const node of box.querySelectorAll("*")) {
       node.removeAttribute("class");
       node.removeAttribute("id");
@@ -592,8 +1089,19 @@
           "ui-monospace, 'DejaVu Sans Mono', Menlo, Consolas, 'Liberation Mono', monospace";
       }
     }
+    // The plain text is the selection's own, except across a diagram: the
+    // engine's version of that is the drawing's labels, so the text is read
+    // off the copy just built instead, which has the source there.
+    let plain = sel.toString();
+    if (drew) {
+      box.style.cssText = "position:fixed;left:-100000px;top:0;";
+      document.body.appendChild(box);
+      plain = box.innerText;
+      box.remove();
+      box.removeAttribute("style");
+    }
     ev.clipboardData.setData("text/html", box.innerHTML);
-    ev.clipboardData.setData("text/plain", sel.toString());
+    ev.clipboardData.setData("text/plain", plain);
     ev.preventDefault();
   });
 
@@ -754,6 +1262,9 @@
     const onPicture = (ev) => {
       if (ev.target && ev.target.tagName === "IMG") apply();
     };
+    // Diagrams are drawn after the document is on screen, and each one that
+    // arrives changes the height above the place just like a picture does.
+    const onDiagram = () => apply();
     const me = {
       target: target,
       stop: () => {
@@ -763,6 +1274,7 @@
         for (const t of TAKEOVER_EVENTS) window.removeEventListener(t, me.stop, true);
         reading.removeEventListener("load", onPicture, true);
         reading.removeEventListener("error", onPicture, true);
+        reading.removeEventListener("zm-diagram", onDiagram);
         if (settling === me) settling = null;
         // Reached: from here on the preview's own position is the place. Not
         // reached (the reader took over, or time ran out first): previewPlace
@@ -782,9 +1294,10 @@
     // replaces one that failed.
     reading.addEventListener("load", onPicture, true);
     reading.addEventListener("error", onPicture, true);
+    reading.addEventListener("zm-diagram", onDiagram);
     hydrated.then(() => {
       if (done) return;
-      apply();   // every picture has its source by now
+      apply();   // every picture has its source, and every diagram is drawn
       // Nothing left to load: the document is as tall as it is going to get.
       if (Array.from(reading.querySelectorAll("img")).every((el) => el.complete)) me.stop();
     });
@@ -1036,11 +1549,19 @@
   function previewTextMap() {
     // Markdown may carry raw HTML through, so skip the text inside elements
     // that render nothing: matching there would count invisible hits.
+    // A drawn diagram is a picture, not text, and the source block it was drawn
+    // from is out of sight; neither is searched. Asked once up front, so a
+    // document without diagrams pays nothing per text node for it.
+    const drawings = !!reading.querySelector("pre[data-zm-drawn]");
     const walker = document.createTreeWalker(reading, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => {
-        const tag = n.parentNode && n.parentNode.nodeName;
-        return (tag === "SCRIPT" || tag === "STYLE")
-          ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+        const parent = n.parentNode;
+        const tag = parent && parent.nodeName;
+        if (tag === "SCRIPT" || tag === "STYLE") return NodeFilter.FILTER_REJECT;
+        if (drawings && parent.closest(".zm-diagram, pre[data-zm-drawn]")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
       },
     });
     const nodes = [];
@@ -1840,7 +2361,7 @@
     setTitle(title, false);
     // Render before revealing the pane the document belongs in, or switching
     // into Preview would show the previous document until this finished.
-    await doRender();
+    await doRender(false, !keep);
     const hydrated = hydration;   // this render's pictures, for settlePreview
     // The view this document was last read in, decided by Nim from the recent
     // files list. Deliberately not persisted: honoring a document's own view is
@@ -2112,6 +2633,8 @@
   function applyBg(hex) {
     const root = document.documentElement.style;
     if (hex) root.setProperty("--paper", hex); else root.removeProperty("--paper");
+    // The code colours and the diagrams' theme follow the background.
+    refreshTone();
   }
   function applyFg(hex) {
     // Scoped to the editor and preview only (not the toolbar) via --content-ink.
@@ -2122,16 +2645,21 @@
   function persistSettings() {
     try {
       if (window.saveSettings) {
-        window.saveSettings(fontChoice, bgColor, textColor, indentPref, tabWidth);
+        window.saveSettings(fontChoice, bgColor, textColor, indentPref, tabWidth,
+                            highlightCode, drawDiagrams);
       }
     } catch (e) {}
   }
+  // Read off the editor rather than the page: the ink there is the one that
+  // suits the paper, which need not be the desktop's (see refreshTone).
   function cssVarHex(name, fallback) {
-    return (getComputedStyle(document.documentElement).getPropertyValue(name).trim()) || fallback;
+    return (getComputedStyle(editor).getPropertyValue(name).trim()) || fallback;
   }
 
   const setRecent = $("set-recent");
   const setRecentClear = $("set-recent-clear");
+  const setHighlight = $("set-highlight");
+  const setDiagrams = $("set-diagrams");
 
   function paintRecentSetting(state) {
     if (state) paintRecent(state);
@@ -2148,6 +2676,8 @@
     if (setFg) setFg.value = textColor || cssVarHex("--ink", "#1A1D24");
     if (setIndent) setIndent.value = indentPref;
     if (setTabWidth) setTabWidth.value = String(tabWidth);
+    if (setHighlight) setHighlight.checked = highlightCode;
+    if (setDiagrams) setDiagrams.checked = drawDiagrams;
     settingsOverlay.hidden = false;
     try { paintRecentSetting(await window.recentState()); }
     catch (e) { log("recentState failed: " + e); }
@@ -2172,6 +2702,20 @@
   if (setFg) setFg.addEventListener("input", () => {
     textColor = setFg.value; applyFg(textColor); persistSettings();
   });
+  // Both apply to the document on show at once, not just to the next one.
+  if (setHighlight) setHighlight.addEventListener("change", async () => {
+    highlightCode = setHighlight.checked;
+    persistSettings();
+    if (highlightCode && !window.hljs && lastRenderedHtml && COLOURABLE.test(lastRenderedHtml)) {
+      await loadHighlighter();
+    }
+    refreshPreviewExtras(true);
+  });
+  if (setDiagrams) setDiagrams.addEventListener("change", () => {
+    drawDiagrams = setDiagrams.checked;
+    persistSettings();
+    refreshPreviewExtras(false);
+  });
   if (setIndent) setIndent.addEventListener("change", async () => {
     indentPref = setIndent.value;
     persistSettings();
@@ -2190,7 +2734,17 @@
   $("set-reset").addEventListener("click", async () => {
     fontChoice = ""; bgColor = ""; textColor = "";
     indentPref = "auto"; tabWidth = 4;
+    const extrasWereOff = !highlightCode || !drawDiagrams;
+    highlightCode = true; drawDiagrams = true;
     applySettings(); applyTabWidth(); persistSettings();
+    if (extrasWereOff) {
+      if (!window.hljs && lastRenderedHtml && COLOURABLE.test(lastRenderedHtml)) {
+        await loadHighlighter();
+      }
+      refreshPreviewExtras(true);
+    }
+    if (setHighlight) setHighlight.checked = true;
+    if (setDiagrams) setDiagrams.checked = true;
     if (setFont) setFont.value = "";
     if (setBg) setBg.value = cssVarHex("--paper", "#EDEBE4");
     if (setFg) setFg.value = cssVarHex("--ink", "#1A1D24");
@@ -2316,7 +2870,7 @@
 
   /* ---- Startup --------------------------------------------------------- */
 
-  async function boot() {
+  async function bootSteps() {
     try {
       const st = await window.loadInitialState();
       if (st) {
@@ -2329,6 +2883,8 @@
         if (typeof st.tabWidth === "number") tabWidth = st.tabWidth;
         if (typeof st.bgColor === "string") bgColor = st.bgColor;
         if (typeof st.textColor === "string") textColor = st.textColor;
+        if (typeof st.highlightCode === "boolean") highlightCode = st.highlightCode;
+        if (typeof st.drawDiagrams === "boolean") drawDiagrams = st.drawDiagrams;
       }
     } catch (e) { log("loadInitialState failed: " + e); }
     applySettings();
@@ -2368,6 +2924,18 @@
     log("ui ready");
   }
 
+  // Startup is over however it ended. A step that failed must not leave the
+  // code colouring and the diagrams waiting forever for a start that already
+  // happened, so the libraries a document on show needs may be fetched now.
+  async function boot() {
+    try {
+      await bootSteps();
+    } finally {
+      bootFinished = true;
+      bootDone();
+    }
+  }
+
   /* ---- Hooks for automated self-test ----------------------------------- */
   // These let the Nim --self-test drive the UI and read results back through
   // the bridge without a human. They are harmless in normal use.
@@ -2401,6 +2969,24 @@
       return { pref: indentPref, kind: indentKind, width: tabWidth };
     },
     getPreviewHtml: function () { return reading.innerHTML; },
+    // Whether each library has been fetched into the page yet.
+    diagramLibraryLoaded: function () { return typeof window.mermaid !== "undefined"; },
+    highlighterLoaded: function () { return typeof window.hljs !== "undefined"; },
+    // Throw away every drawing made so far, so the next diagram on show has
+    // to be drawn again, as it would after a theme change.
+    forgetDrawings: function () { svgCache.clear(); svgCacheChars = 0; return true; },
+    holdDiagrams: function () {
+      let release = null;
+      const promise = new Promise((r) => { release = r; });
+      diagramHold = { promise: promise, release: release };
+      return true;
+    },
+    releaseDiagrams: function () {
+      const h = diagramHold;
+      diagramHold = null;
+      if (h) h.release();
+      return true;
+    },
     // The fragment Nim returned, before the images in it were given their
     // sources: this is what the self-test asserts the rewriting on.
     getRenderedHtml: function () { return lastRenderedHtml; },

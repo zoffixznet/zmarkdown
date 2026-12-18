@@ -36,6 +36,48 @@ suite "json round trip":
     check parseState(parseJson("""{"renderMode": "quantum"}""")).renderMode == ""
     check parseState(parseJson("""{"renderMode": 7}""")).renderMode == ""
 
+suite "preview settings: code highlighting and diagrams":
+  test "both are on by default":
+    let s = defaultState()
+    check s.highlightCode
+    check s.drawDiagrams
+
+  test "a state file written before they existed keeps them on":
+    # Earlier versions wrote no such keys; their absence is not a choice.
+    let s = parseState(parseJson("""{"width": 900, "height": 700, "view": "preview"}"""))
+    check s.highlightCode
+    check s.drawDiagrams
+    let fromString = loadStateFromString("""{"recentEnabled": false}""")
+    check fromString.isSome
+    check fromString.get.highlightCode
+    check fromString.get.drawDiagrams
+
+  test "turning either off round trips, independently":
+    for (hl, dg) in [(false, true), (true, false), (false, false), (true, true)]:
+      var s = defaultState()
+      s.highlightCode = hl
+      s.drawDiagrams = dg
+      let back = parseState(s.toJson())
+      check back.highlightCode == hl
+      check back.drawDiagrams == dg
+
+  test "a wrong-typed value is ignored rather than read as off":
+    let s = parseState(parseJson("""{"highlightCode": "no", "drawDiagrams": 0}"""))
+    check s.highlightCode
+    check s.drawDiagrams
+
+  test "they survive a save and load through a real file":
+    let path = getTempDir() / ("zmarkdown-test-preview-settings-" &
+                               $getCurrentProcessId() & ".json")
+    var s = defaultState()
+    s.highlightCode = false
+    s.drawDiagrams = false
+    check saveState(s, path)
+    let back = loadState(path)
+    check not back.highlightCode
+    check not back.drawDiagrams
+    removeFile(path)
+
 suite "recent files in the persisted state":
   test "tracking is on by default and the list starts empty":
     let s = defaultState()
