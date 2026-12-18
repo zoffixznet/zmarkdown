@@ -333,6 +333,12 @@
     }
   }
 
+  const DRAWING_MARK = (() => {
+    const words = new Uint32Array(4);
+    crypto.getRandomValues(words);
+    return Array.from(words, (w) => w.toString(16).padStart(8, "0")).join("");
+  })();
+
   /* -- Drawing diagrams -- */
   // A drawing goes in just before the block it was drawn from, and the block
   // stays where it is, hidden (pre[data-zm-drawn]). Turning diagrams off, or the
@@ -340,6 +346,13 @@
   // carries its source (data-zm-diagram) for the copy handler. A drawing knows
   // its block (zmFor), what it was drawn from (zmKey: theme and source), and its
   // place among the document's diagrams (zmIndex).
+  //
+  // Both markers carry DRAWING_MARK, a random value made fresh for each run.
+  // The document's own raw HTML reaches the page unsanitized, so it could
+  // carry class="zm-diagram" and a data-zm-diagram of its choosing; without
+  // the mark, copying the harmless text inside such an element would put that
+  // hidden attribute on the clipboard instead. The copy handler trusts only
+  // elements bearing this run's mark, which no document can know in advance.
   //
   // Drawing is asynchronous and takes a moment, so nothing on screen waits on
   // it, and whatever was drawn before stays up until its replacement is ready:
@@ -447,6 +460,7 @@
     const el = document.createElement("div");
     el.className = "zm-diagram";
     el.setAttribute("data-zm-diagram", source);
+    el.setAttribute("data-zm-mark", DRAWING_MARK);
     el.innerHTML = svg;
     el.zmKey = key;
     // A link in a diagram is an SVG link, which may only carry an xlink:href.
@@ -473,7 +487,7 @@
     if (pre.previousElementSibling !== el) pre.before(el);
     el.zmFor = pre;
     el.zmIndex = index;
-    pre.setAttribute("data-zm-drawn", "");
+    pre.setAttribute("data-zm-drawn", DRAWING_MARK);
     pre.removeAttribute("data-zm-error");
   }
 
@@ -1063,7 +1077,9 @@
     // from - the document's own markup - and the hidden copy of that block
     // kept beside the drawing is dropped so it does not come along twice.
     let drew = false;
-    for (const d of box.querySelectorAll(".zm-diagram[data-zm-diagram]")) {
+    // Only drawings this page made: see DRAWING_MARK.
+    for (const d of box.querySelectorAll('.zm-diagram[data-zm-diagram][data-zm-mark="' +
+                                         DRAWING_MARK + '"]')) {
       const pre = document.createElement("pre");
       const code = document.createElement("code");
       code.textContent = d.getAttribute("data-zm-diagram");
@@ -1071,7 +1087,7 @@
       d.replaceWith(pre);
       drew = true;
     }
-    for (const pre of box.querySelectorAll("pre[data-zm-drawn]")) pre.remove();
+    for (const pre of box.querySelectorAll('pre[data-zm-drawn="' + DRAWING_MARK + '"]')) pre.remove();
     for (const node of box.querySelectorAll("*")) {
       node.removeAttribute("class");
       node.removeAttribute("id");

@@ -2990,6 +2990,10 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
         if not ex{"dgCopyText"}.getStr().contains("A[Alpha] --> B[Beta]"):
           failures.add("copying a diagram as text did not give its source (got '" &
             ex{"dgCopyText"}.getStr() & "')")
+        let spoofed = ex{"spoofCopyHtml"}.getStr() & "\n" & ex{"spoofCopyText"}.getStr()
+        if spoofed.contains("SPOOFED") or not ex{"spoofCopyText"}.getStr().contains("Shown text"):
+          failures.add("copying an element of the document posing as a drawing did not " &
+            "give the text it shows (got '" & spoofed & "')")
         if ex{"findInDiagram"}.getInt() != 0:
           failures.add("find matched text inside a drawn diagram or its hidden source")
         if ex{"findAroundDiagram"}.getInt() != 1:
@@ -3942,6 +3946,18 @@ proc runSelfTest(forceCpu, forceGpu: bool): int =
             ex.dgCopyHtml = dgCopy.html;
             ex.dgCopyText = dgCopy.text;
           }
+          // The document's own HTML posing as a drawing, as raw HTML in a
+          // document can: copying it must give the text it shows, never the
+          // hidden attribute.
+          var spoofEx = document.createElement("div");
+          spoofEx.className = "zm-diagram";
+          spoofEx.setAttribute("data-zm-diagram", "SPOOFED-SOURCE");
+          spoofEx.textContent = "Shown text";
+          rdEx.appendChild(spoofEx);
+          var spoofCopy = copyEx(spoofEx, false);
+          spoofEx.remove();
+          ex.spoofCopyHtml = spoofCopy.html;
+          ex.spoofCopyText = spoofCopy.text;
           await window.__zm.findOpen(false);
           ex.findInDiagram = (await window.__zm.findQuery("Alpha", false, false)).total;
           ex.findAroundDiagram = (await window.__zm.findQuery("After", false, false)).total;
